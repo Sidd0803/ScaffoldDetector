@@ -1,0 +1,9 @@
+.DS_Store
+.git
+.venv
+__pycache__
+*.pyc
+runs
+frames-rain
+nyc_*.csv
+
