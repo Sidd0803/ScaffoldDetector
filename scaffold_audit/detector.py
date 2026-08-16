@@ -320,12 +320,21 @@ class ClaudeDetector(Detector):
                     results[frame_id] = DetectionResult(
                         frame_id, error=f"unparseable_response: {exc}"
                     )
-        finally:
-            # Only closed once every result has been read. If this raises or the
-            # process dies first, the commitment stays open and its outstanding
-            # estimate keeps counting against the lifetime cap.
-            if commitment is not None and self.ledger is not None:
-                self.ledger.close_commitment(commitment)
+        except Exception:
+            # The batch was accepted and may still be billing. Leaving the
+            # commitment OPEN is the correct outcome for both interrupted
+            # cases, and they are separate:
+            #   - the process dies: nothing runs here, and the commitment is
+            #     already on disk from open_commitment;
+            #   - this raises (a 24h poll timeout, or the results loop failing
+            #     mid-iteration): we must not close, because closing would
+            #     release the outstanding estimate for work that was submitted.
+            # A poll timeout is the most likely way a real batch run ends
+            # badly, so this path matters more than the crash one.
+            raise
+        # Closed only on success, once every result has actually been read.
+        if commitment is not None and self.ledger is not None:
+            self.ledger.close_commitment(commitment)
         return results
 
     def _await_batch(self, batch_id: str) -> Any:

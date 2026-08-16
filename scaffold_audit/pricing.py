@@ -13,6 +13,15 @@ $2/$10 was announced as introductory through 2026-08-31 and has since been made
 permanent — the scheduled increase will not occur. A branch written against that
 date would have started over-estimating Sonnet by 50% on 1 September and
 aborting jobs early against the cap, with nothing to signal why.
+
+**Every entry carries its source and fetch date.** Two separate reviews
+re-litigated the Sonnet rate from a cached snapshot that predated the
+announcement; the provenance stamp is what stops a third. A live source beats a
+cached one.
+
+**Standing rule: when a rate is uncertain, pin the HIGHER value.**
+Over-estimating aborts a job early and says so; under-estimating overshoots the
+cap silently. Prefer the failure that announces itself.
 """
 
 from __future__ import annotations
@@ -21,6 +30,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 RATES_AS_OF = "2026-08-16"
+RATES_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
 
 # The Message Batches API is billed at half the standard rate.
 BATCH_DISCOUNT = 0.5
@@ -33,11 +43,14 @@ class ModelRate:
     output_per_mtok: float
 
 
+# All three verified against RATES_SOURCE, fetched 2026-08-16.
 RATES: dict[str, ModelRate] = {
     "claude-haiku-4-5": ModelRate("claude-haiku-4-5", 1.00, 5.00),
-    # $2/$10 is the standard price. It was announced as introductory through
-    # 2026-08-31, but the increase to $3/$15 was cancelled — do not reintroduce
-    # an expiry here.
+    # $2/$10 is the standard price. Announced as introductory through
+    # 2026-08-31, but RATES_SOURCE (fetched 2026-08-16) states verbatim that the
+    # increase to $3/$15 "will not occur". Do not reintroduce an expiry here,
+    # and do not "correct" this back to $3/$15 from a cached reference — that
+    # has now been attempted twice from snapshots predating the announcement.
     "claude-sonnet-5": ModelRate("claude-sonnet-5", 2.00, 10.00),
     "claude-opus-5": ModelRate("claude-opus-5", 5.00, 25.00),
 }
@@ -85,6 +98,16 @@ def cost_usd(
 # Images are tokenised in 28x28 patches: ceil(w/28) * ceil(h/28), capped by the
 # model's resolution tier. An earlier (w*h)/750 approximation was written from
 # memory and is wrong.
+#
+# This is the OFFLINE estimator, used for planning figures only. The ledger's
+# preflight calls count_tokens, which is authoritative and accounts for the
+# tier without reimplementing this arithmetic — so if a measurement against
+# real frames disagrees with these constants, it is this estimator that moves,
+# not the guardrail.
+#
+# The per-tier token CAP matters as much as the resize: a 1920x1080 frame
+# resized to a 1568px long edge yields 1,792 patches, which the standard tier
+# then caps at 1,568. Omitting the cap overstates standard-tier cost.
 IMAGE_PATCH_PX = 28
 
 

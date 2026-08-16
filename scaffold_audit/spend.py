@@ -268,10 +268,14 @@ class SpendLedger:
         *did* run. Cancelling something already settled would erase real spend,
         so that is refused.
         """
-        if commitment.settled_usd:
+        # Guard on the request COUNT as well as the dollar amount: a result
+        # reporting zero usage settles a request while leaving settled_usd at
+        # 0.0, which is falsy, so a dollars-only check accepted the
+        # cancellation and removed the whole commitment.
+        if commitment.requests_settled or commitment.settled_usd:
             raise ValueError(
-                f"commitment {commitment.commitment_id} has settled spend; "
-                f"close it instead of cancelling."
+                f"commitment {commitment.commitment_id} has settled "
+                f"{commitment.requests_settled} request(s); close it instead of cancelling."
             )
         if commitment in self.commitments:
             self.commitments.remove(commitment)

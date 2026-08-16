@@ -243,7 +243,9 @@ class FakeAnthropic:
 
 def requests_for(tmp_path, count=3):
     for index in range(count):
-        write_frame(tmp_path, f"cam{index}.jpg", MIN_FRAME_BYTES + 1, fill=bytes([65 + index]))
+        # Distinct content per frame so dedupe does not collapse them; the byte
+        # value wraps because a large count would otherwise overflow bytes().
+        write_frame(tmp_path, f"cam{index:04d}.jpg", MIN_FRAME_BYTES + 1 + index, fill=bytes([65 + index % 26]))
     return frames_to_requests(collect_frames(tmp_path))
 
 
@@ -315,9 +317,9 @@ def test_detect_batch_records_actual_usage_from_every_response(tmp_path):
 def test_detect_batch_parses_detections(tmp_path):
     detector = ClaudeDetector(ledger=make_ledger(tmp_path), client=FakeAnthropic())
     results = detector.detect_batch(requests_for(tmp_path, count=2))
-    assert set(results) == {"cam0", "cam1"}
-    assert results["cam0"].detections[0].label == "sidewalk_shed"
-    assert results["cam0"].positive
+    assert set(results) == {"cam0000", "cam0001"}
+    assert results["cam0000"].detections[0].label == "sidewalk_shed"
+    assert results["cam0000"].positive
 
 
 def test_failed_batch_entries_become_errors_not_negatives(tmp_path):
@@ -333,7 +335,7 @@ def test_failed_batch_entries_become_errors_not_negatives(tmp_path):
 def test_unparseable_response_becomes_an_error(tmp_path):
     client = FakeAnthropic(response_text="I could not analyse this image.")
     detector = ClaudeDetector(ledger=make_ledger(tmp_path), client=client)
-    result = detector.detect_batch(requests_for(tmp_path, count=1))["cam0"]
+    result = detector.detect_batch(requests_for(tmp_path, count=1))["cam0000"]
     assert not result.ok
     assert "unparseable_response" in result.error
 
@@ -342,7 +344,7 @@ def test_batch_requests_carry_the_frame_id_as_custom_id(tmp_path):
     client = FakeAnthropic()
     detector = ClaudeDetector(ledger=make_ledger(tmp_path), client=client)
     detector.detect_batch(requests_for(tmp_path, count=2))
-    assert [r["custom_id"] for r in client.created_requests] == ["cam0", "cam1"]
+    assert [r["custom_id"] for r in client.created_requests] == ["cam0000", "cam0001"]
     assert client.created_requests[0]["params"]["model"] == TIER_1_MODEL
 
 
@@ -397,3 +399,49 @@ def test_gemini_detector_is_gone():
     import scaffold_audit.detector as module
 
     assert not hasattr(module, "GeminiDetector")
+
+
+def test_a_poll_timeout_leaves_the_commitment_open(tmp_path):
+    """The batch was accepted and may still be billing. Closing on the failure
+    path released the outstanding estimate for submitted work — and a 24h poll
+    timeout is the most likely way a real batch run ends badly."""
+
+    class TimingOut(FakeAnthropic):
+        def __init__(self):
+            super().__init__()
+            self.messages.batches.retrieve = self._never_ends
+
+        def _never_ends(self, batch_id):
+            return SimpleNamespace(id=batch_id, processing_status="in_progress")
+
+    ledger = make_ledger(tmp_path)
+    detector = ClaudeDetector(
+        ledger=ledger, client=TimingOut(), poll_seconds=0, timeout_seconds=-1
+    )
+    with pytest.raises(TimeoutError):
+        detector.detect_batch(requests_for(tmp_path, count=120))
+
+    commitment = ledger.commitments[-1]
+    assert commitment.closed_at is None, "submitted work must stay committed"
+    assert commitment.outstanding_requests == 120
+    assert ledger.run_committed_usd > 0
+    # And the next run must see it.
+    successor = make_ledger(tmp_path)
+    assert successor.lifetime_before_run_usd > 0
+
+
+def test_a_failure_reading_results_leaves_the_commitment_open(tmp_path):
+    class ResultsExplode(FakeAnthropic):
+        def __init__(self):
+            super().__init__()
+            self.messages.batches.results = self._boom
+
+        def _boom(self, batch_id):
+            raise RuntimeError("connection reset mid-iteration")
+
+    ledger = make_ledger(tmp_path)
+    detector = ClaudeDetector(ledger=ledger, client=ResultsExplode())
+    with pytest.raises(RuntimeError, match="connection reset"):
+        detector.detect_batch(requests_for(tmp_path, count=3))
+    assert ledger.commitments[-1].closed_at is None
+    assert ledger.run_committed_usd > 0

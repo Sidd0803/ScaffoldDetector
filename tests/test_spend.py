@@ -177,7 +177,7 @@ def test_a_settled_commitment_cannot_be_cancelled(tmp_path):
     led = ledger(tmp_path)
     commitment = led.preflight("tier1", TIER_1_MODEL, 2_000, 300, requests=10)
     led.settle(commitment, input_tokens=2_000, output_tokens=50, requests=1)
-    with pytest.raises(ValueError, match="settled spend"):
+    with pytest.raises(ValueError, match="has settled"):
         led.cancel_commitment(commitment)
 
 
@@ -373,3 +373,18 @@ def test_no_path_leaks_a_reservation_permanently(tmp_path):
     assert led.run_estimated_usd == 0.0
     assert led.run_committed_usd == pytest.approx(led.run_actual_usd)
     assert all(c.closed_at is not None for c in led.commitments)
+
+
+def test_a_zero_usage_settlement_still_blocks_cancellation(tmp_path):
+    """A result reporting zero usage settles a request but leaves settled_usd
+    at 0.0, which is falsy — a dollars-only guard accepted the cancellation and
+    removed the whole commitment. The reservation-leak class from the other
+    direction."""
+    led = ledger(tmp_path)
+    commitment = led.preflight("tier1", TIER_1_MODEL, 1_000, 100, requests=10)
+    led.settle(commitment, input_tokens=0, output_tokens=0, requests=1)
+    assert commitment.settled_usd == 0.0
+    assert commitment.requests_settled == 1
+    with pytest.raises(ValueError, match="settled"):
+        led.cancel_commitment(commitment)
+    assert led.run_committed_usd > 0
