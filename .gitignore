@@ -2,7 +2,8 @@
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
 runs/
 frames-rain/
+data_cache/
 nyc_*.csv
-

@@ -1,0 +1,266 @@
+"""Phase 1: the citywide sidewalk-shed duration report.
+
+Runs on permit records alone. No camera, no API key, no geocoding, no inference
+cost. This is the core of the product; the vision work corroborates it.
+
+    python -m scaffold_audit.duration_report --limit 0
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+from collections import Counter
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any
+
+from .categories import churn_permittees, classify_timeline
+from .config import load_settings
+from .socrata import (
+    DATASET_FISP,
+    DATASET_PERMITS,
+    NON_COVERAGE_STATUSES,
+    SHED_WORK_TYPES,
+    SocrataError,
+    fetch_fisp,
+    fetch_shed_permits,
+    latest_fisp_by_bin,
+    parse_fisp_row,
+    parse_permit_row,
+)
+from .timeline import EXTENDED_DURATION_DAYS, LONG_STANDING_DAYS, Timeline, build_timelines
+
+PRIORITY_ORDER = {"high": 0, "medium": 1, "low": 2}
+
+
+def build_site_records(
+    timelines: list[Timeline],
+    as_of: date,
+    fisp_by_bin: dict[str, Any],
+    churn: dict[str, int],
+    include_historical: bool = False,
+) -> list[dict[str, Any]]:
+    """Turn timelines into reviewable sites.
+
+    By default only buildings whose coverage is in force on ``as_of`` are
+    emitted. A shed that stood for two years and came down in 2018 is history,
+    not a case, and including it buries the live queue several times over.
+    """
+    churn_names = set(churn)
+    sites: list[dict[str, Any]] = []
+    for timeline in timelines:
+        if not include_historical and not timeline.covered_on(as_of):
+            continue
+        fisp = fisp_by_bin.get(timeline.bin)
+        findings = classify_timeline(timeline, as_of, fisp=fisp, churn_permittees=churn_names)
+        if not findings:
+            continue
+        top_priority = min(
+            (PRIORITY_ORDER.get(finding.priority, 3) for finding in findings), default=3
+        )
+        sites.append(
+            {
+                "site_id": f"{timeline.building_key}:{timeline.work_type}",
+                "priority": ["high", "medium", "low"][min(top_priority, 2)],
+                "categories": [finding.category for finding in findings],
+                "findings": [finding.to_dict() for finding in findings],
+                "timeline": timeline.to_dict(as_of),
+                "fisp": fisp.to_dict() if fisp else None,
+                "permits": [record.to_dict() for record in timeline.records],
+            }
+        )
+
+    sites.sort(
+        key=lambda site: (
+            PRIORITY_ORDER.get(site["priority"], 3),
+            -site["timeline"]["longest_span_days"],
+            site["site_id"],
+        )
+    )
+    return sites
+
+
+def write_outputs(
+    run_dir: Path, sites: list[dict[str, Any]], meta: dict[str, Any]
+) -> None:
+    run_dir.mkdir(parents=True, exist_ok=True)
+    (run_dir / "sites.json").write_text(json.dumps(sites, indent=2), encoding="utf-8")
+    (run_dir / "run_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
+
+    fields = [
+        "site_id",
+        "priority",
+        "categories",
+        "bin",
+        "bbl",
+        "address",
+        "borough",
+        "work_type",
+        "first_permit_date",
+        "last_expiry_date",
+        "longest_span_days",
+        "total_covered_days",
+        "covered_on_as_of",
+        "days_since_last_expiry",
+        "n_permits",
+        "n_renewals",
+        "n_sequences",
+        "n_gaps",
+        "longest_gap_days",
+        "has_unbounded_records",
+        "fisp_status",
+    ]
+    with (run_dir / "sites.csv").open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        for site in sites:
+            timeline = site["timeline"]
+            writer.writerow(
+                {
+                    "site_id": site["site_id"],
+                    "priority": site["priority"],
+                    "categories": "|".join(site["categories"]),
+                    "bin": timeline["bin"],
+                    "bbl": timeline["bbl"],
+                    "address": timeline["address"],
+                    "borough": timeline["borough"],
+                    "work_type": timeline["work_type"],
+                    "first_permit_date": timeline["first_permit_date"] or "",
+                    "last_expiry_date": timeline["last_expiry_date"] or "",
+                    "longest_span_days": timeline["longest_span_days"],
+                    "total_covered_days": timeline["total_covered_days"],
+                    "covered_on_as_of": timeline["covered_on_as_of"],
+                    "days_since_last_expiry": timeline["days_since_last_expiry"]
+                    if timeline["days_since_last_expiry"] is not None
+                    else "",
+                    "n_permits": timeline["n_permits"],
+                    "n_renewals": timeline["n_renewals"],
+                    "n_sequences": timeline["n_sequences"],
+                    "n_gaps": timeline["n_gaps"],
+                    "longest_gap_days": timeline["longest_gap_days"],
+                    "has_unbounded_records": timeline["has_unbounded_records"],
+                    "fisp_status": (site["fisp"] or {}).get("current_status", ""),
+                }
+            )
+
+
+def summarise(
+    timelines: list[Timeline],
+    sites: list[dict[str, Any]],
+    as_of: date,
+    include_historical: bool = False,
+) -> dict[str, Any]:
+    currently_covered = [t for t in timelines if t.covered_on(as_of)]
+    durations = sorted((t.longest_span_days for t in currently_covered), reverse=True)
+    return {
+        "buildings_with_any_shed_history": len({t.building_key for t in timelines}),
+        "timelines": len(timelines),
+        "currently_covered_timelines": len(currently_covered),
+        "currently_covered_buildings": len({t.building_key for t in currently_covered}),
+        "median_current_duration_days": durations[len(durations) // 2] if durations else 0,
+        "mean_current_duration_days": round(sum(durations) / len(durations)) if durations else 0,
+        "currently_covered_over_1y": sum(1 for d in durations if d >= EXTENDED_DURATION_DAYS),
+        "currently_covered_over_5y": sum(1 for d in durations if d >= LONG_STANDING_DAYS),
+        "sites_emitted": len(sites),
+        "sites_scope": "all coverage history"
+        if include_historical
+        else "coverage in force on as_of",
+        "priority_counts": dict(Counter(site["priority"] for site in sites)),
+        "category_counts": dict(
+            Counter(category for site in sites for category in site["categories"])
+        ),
+    }
+
+
+def run(args: argparse.Namespace) -> Path:
+    settings = load_settings()
+    as_of = date.fromisoformat(args.as_of) if args.as_of else date.today()
+    run_id = args.run_id or datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
+    run_dir = settings.output_dir / run_id
+    cache_dir = Path(args.cache_dir) if args.cache_dir else settings.data_cache_dir
+
+    permits_snapshot = fetch_shed_permits(cache_dir, refresh=args.refresh)
+    fisp_snapshot = fetch_fisp(cache_dir, refresh=args.refresh)
+
+    permit_records = [parse_permit_row(row) for row in permits_snapshot.rows]
+    fisp_records = [parse_fisp_row(row) for row in fisp_snapshot.rows]
+    fisp_by_bin = latest_fisp_by_bin(fisp_records)
+
+    timelines, unkeyed = build_timelines(permit_records)
+    if args.limit:
+        timelines = sorted(timelines, key=lambda t: -t.longest_span_days)[: args.limit]
+
+    # Churn is measured across current coverage only, so a contractor is not
+    # flagged today for a portfolio they wound down years ago.
+    churn = churn_permittees([t for t in timelines if t.covered_on(as_of)])
+    sites = build_site_records(
+        timelines, as_of, fisp_by_bin, churn, include_historical=args.include_historical
+    )
+
+    summary = summarise(timelines, sites, as_of, include_historical=args.include_historical)
+    meta = {
+        "run_id": run_id,
+        "phase": "1-permit-timeline-core",
+        "as_of": as_of.isoformat(),
+        "generated_at": datetime.now(UTC).isoformat(),
+        "sources": {
+            "permits": permits_snapshot.provenance(),
+            "fisp": fisp_snapshot.provenance(),
+        },
+        "ingest": {
+            "work_types": list(SHED_WORK_TYPES),
+            "permit_rows_pulled": len(permit_records),
+            "fisp_rows_pulled": len(fisp_records),
+            "fisp_buildings": len(fisp_by_bin),
+            "records_without_bin_or_bbl": unkeyed,
+            "non_coverage_statuses_applied": sorted(NON_COVERAGE_STATUSES),
+            "records_excluded_by_status": sum(t.records_excluded_by_status for t in timelines),
+            "records_missing_start_date": sum(t.records_missing_start for t in timelines),
+            "records_missing_end_date": sum(t.records_missing_end for t in timelines),
+            "timelines_with_incomplete_records": sum(
+                1 for t in timelines if t.has_unbounded_records
+            ),
+        },
+        "summary": summary,
+        "churn_permittees": dict(sorted(churn.items(), key=lambda kv: -kv[1])[:25]),
+        "limitations": [
+            "Candidate cases for human review. Not legal determinations.",
+            "No accuracy, precision or confidence figures are reported; no labelled "
+            "evaluation set exists for this tool.",
+            f"{DATASET_PERMITS} covers the DOB NOW era only. Coverage that began before "
+            "the DOB NOW migration is not represented.",
+            f"{DATASET_FISP} reports on a filing-cycle cadence, not in real time.",
+            "Coverage gaps are suppressed for buildings with unparseable permit rows, "
+            "so the gap count is a floor rather than a total.",
+        ],
+    }
+
+    write_outputs(run_dir, sites, meta)
+    print(json.dumps(summary, indent=2))
+    print(f"wrote {len(sites)} sites to {run_dir}")
+    return run_dir
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--run-id", default="")
+    parser.add_argument("--as-of", default="", help="Observation date, defaults to today.")
+    parser.add_argument("--limit", type=int, default=0, help="Keep only the N longest timelines.")
+    parser.add_argument("--cache-dir", default="", help="Override the raw-pull cache directory.")
+    parser.add_argument("--refresh", action="store_true", help="Re-pull instead of using cache.")
+    parser.add_argument(
+        "--include-historical",
+        action="store_true",
+        help="Also emit buildings whose coverage ended before --as-of. Off by default: "
+        "historical coverage is context, not a present-tense case.",
+    )
+    try:
+        run(parser.parse_args())
+    except SocrataError as exc:
+        raise SystemExit(f"ingest failed: {exc}") from exc
+
+
+if __name__ == "__main__":
+    main()

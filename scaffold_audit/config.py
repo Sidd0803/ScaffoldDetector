@@ -14,6 +14,7 @@ class Settings:
     permit_csv: str
     local_frame_dir: Path
     output_dir: Path
+    data_cache_dir: Path
     detector_mode: str
     gemini_model: str
     gcp_project: str | None
@@ -39,6 +40,7 @@ def load_settings() -> Settings:
         ),
         local_frame_dir=Path(os.getenv("LOCAL_FRAME_DIR", str(ROOT / "frames-rain"))),
         output_dir=Path(os.getenv("OUTPUT_DIR", str(ROOT / "runs"))),
+        data_cache_dir=Path(os.getenv("DATA_CACHE_DIR", str(ROOT / "data_cache"))),
         detector_mode=os.getenv("DETECTOR_MODE", "mock").lower(),
         gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
         gcp_project=os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCP_PROJECT"),

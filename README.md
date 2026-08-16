@@ -1,14 +1,70 @@
-# NYC Scaffold Audit Prototype
+# NYC Sidewalk Shed Audit
 
-This is a GCP-ready prototype for a one-shot audit of NYC sidewalk sheds and scaffolds.
-It starts from NYC DOT traffic camera images, runs a Gemini scaffold detector, matches detections against DOB scaffold permit records, and creates a review queue of candidate cases.
+How long has that sidewalk shed been up?
 
-## Current Data
+The audit leads with DOB permit records and uses camera imagery only to
+corroborate them. Read [SPEC.md](SPEC.md) before changing behaviour — it records
+the design decisions, the ten case categories, the language rules and the
+non-goals.
 
-- `frames-rain/`: local cache of 964 NYC DOT camera snapshots.
-- `nyc_scaffold_permit_records_legacy_raw_sh_sf.csv`: scaffold-related DOB permit records with coordinates.
-- `nyc_expired_scaffold_permit_records_legacy_2026-08-07.csv`: expired/lapsed scaffold permit subset as of 2026-08-07.
-- Live DOT camera metadata: `https://webcams.nyctmc.org/api/cameras/`.
+## Phase 1: the citywide duration report
+
+Runs on permit records alone. No camera, no API key, no geocoding, no inference
+cost.
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+python -m scaffold_audit.duration_report --as-of 2026-08-16
+```
+
+First run pulls ~177k shed permits and ~87k facade filings from Socrata and
+caches them under `data_cache/` (gitignored); later runs reuse the cache unless
+you pass `--refresh`. It takes about 90 seconds cold and writes `sites.json`,
+`sites.csv` and `run_meta.json` to `runs/<run-id>/`.
+
+Measured on the 2026-08-16 snapshot:
+
+| | |
+|---|---|
+| buildings with coverage in force | 9,789 |
+| mean current duration | 546 days |
+| median current duration | 366 days |
+| standing 1+ years | 10,231 |
+| standing 5+ years | 286 |
+| longest | 3,467 days — 9 Bruckner Boulevard, Bronx |
+
+By default only buildings whose coverage is in force on `--as-of` are emitted; a
+shed that came down in 2018 is context, not a case. Pass `--include-historical`
+to see everything.
+
+```bash
+python -m pytest tests/ -q
+```
+
+## Data sources
+
+Present tense, live:
+
+- `rbx6-tga4` — DOB NOW: Build Approved Permits. Primary source of record.
+- `xubg-57si` — DOB NOW: Safety Facades (FISP) compliance filings.
+
+Historical only, **never valid for present-tense claims** (SPEC.md §6):
+
+- `ipu4-2q9a` and the bundled `nyc_*.csv` exports — legacy BIS, whose shed rows
+  stop at issuance 2020-05-01.
+- `2jy7-cddj` — unusable. A saved view over the frozen BIS data whose stored
+  query selects a dropped column, so every request returns HTTP 400.
+
+Also present: `frames-rain/`, a local cache of 964 NYC DOT camera snapshots, and
+live camera metadata at `https://webcams.nyctmc.org/api/cameras/`. Both are
+Phase 3 inputs.
+
+## Phase 2+ (superseded sections below)
+
+Everything from here down describes the original camera-first prototype and is
+being reworked. The Gemini detector is scheduled for removal in Phase 2.
 
 ## Local Development Without GCP Credentials
 
@@ -83,10 +139,11 @@ Set `ALLOW_UNAUTHENTICATED=false` before deploy if the review UI should require 
 
 ## Case Categories
 
-- `visible_lapsed_scaffold`: scaffold detected near an expired/lapsed permit.
-- `visible_no_nearby_permit`: scaffold detected without a nearby permit match.
-- `visible_active_permit`: scaffold detected near an active permit.
-- `lapsed_permit_no_visual`: lapsed permit near the camera but no scaffold detected.
-- `ambiguous_scaffold`: uncertain detector result that should be reviewed.
+The ten current categories are defined in [SPEC.md §4](SPEC.md). The five
+categories the original prototype emitted have been removed: they keyed off a
+permit corpus in which 99.98% of rows read as lapsed, so "visible shed + lapsed
+permit" carried no information.
 
-These are candidate cases for human review, not final violation determinations.
+These are candidate cases for human review, not determinations. No accuracy,
+precision or confidence figures are reported anywhere in this tool — no labelled
+evaluation set exists for it.
