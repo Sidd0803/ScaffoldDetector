@@ -413,3 +413,75 @@ def test_a_legacy_lifetime_ledger_is_read_not_reset(tmp_path):
     )
     led = SpendLedger.create("new-run", tmp_path / "run", cache)
     assert led.lifetime_before_run_usd == pytest.approx(3.25)
+
+
+# --- lifetime ledger format handling ---
+
+
+def write_lifetime(tmp_path, payload) -> None:
+    cache = tmp_path / "cache"
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "spend_ledger_lifetime.json").write_text(json.dumps(payload))
+
+
+def make(tmp_path):
+    return SpendLedger.create("r", tmp_path / "run", tmp_path / "cache")
+
+
+def test_a_newer_format_is_refused_not_guessed_at(tmp_path):
+    """The worst failure this file has. A newer writer may store committed
+    spend under a key this reader does not know, which reads as $0.00 and lets
+    a run spend against a budget already gone. Nothing detects that — it is not
+    a corrupt file, it is a confidently misread one."""
+    write_lifetime(tmp_path, {"format_version": 3, "runs": {"a": {"committed_usd": 5.0}}})
+    with pytest.raises(SpendLimitExceeded) as exc:
+        make(tmp_path)
+    assert "newer than this build understands" in str(exc.value)
+
+
+def test_the_current_format_is_accepted(tmp_path):
+    write_lifetime(tmp_path, {"format_version": 2, "runs": {"a": {"committed_usd": 5.0}}})
+    assert make(tmp_path).lifetime_before_run_usd == pytest.approx(5.0)
+
+
+def test_a_versionless_file_takes_the_legacy_path(tmp_path):
+    write_lifetime(tmp_path, {"runs": {"a": 3.25}})
+    assert make(tmp_path).lifetime_before_run_usd == pytest.approx(3.25)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"runs": []},                       # runs is a list
+        {"runs": {"a": None}},              # null entry
+        {"runs": {"a": [1, 2]}},            # list entry
+        {"runs": {"a": "1.50"}},            # string entry — must NOT read as $1.50
+        {"runs": {"a": {"committed_usd": "1.50"}}},
+    ],
+)
+def test_an_unrecognised_shape_refuses_instead_of_crashing_or_guessing(tmp_path, payload):
+    """A string reading as $1.50, or a null becoming a TypeError, are the same
+    class of bug: a plausible figure or a bare stack trace where there should
+    have been a refusal naming the problem."""
+    write_lifetime(tmp_path, payload)
+    with pytest.raises(SpendLimitExceeded) as exc:
+        make(tmp_path)
+    assert "refusing to spend" in str(exc.value)
+
+
+def test_a_non_object_ledger_is_refused(tmp_path):
+    write_lifetime(tmp_path, [1, 2, 3])
+    with pytest.raises(SpendLimitExceeded, match="not an object"):
+        make(tmp_path)
+
+
+def test_the_stale_legacy_total_is_dropped_on_write(tmp_path):
+    """Two totals in one file, where one is a lie a reader would reasonably
+    trust."""
+    write_lifetime(tmp_path, {"runs": {"old": 2.0}, "total_usd": 2.0})
+    led = make(tmp_path)
+    led.record_actual("t", TIER_1_MODEL, 1_000_000, 0, requests=1)
+    payload = json.loads(led.lifetime_ledger_path.read_text())
+    assert "total_usd" not in payload
+    assert payload["format_version"] == 2
+    assert payload["total_committed_usd"] == pytest.approx(2.5)

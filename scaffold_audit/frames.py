@@ -101,7 +101,7 @@ def frame_stats(path: Path) -> tuple[tuple[int, int], float] | None:
         with Image.open(path) as image:
             size = image.size
             grey = image.convert("L").resize((32, 24))
-            pixels = list(grey.getdata())
+            pixels = list(grey.convert("L").tobytes())
     except Exception:
         return None
     return size, sum(pixels) / len(pixels)

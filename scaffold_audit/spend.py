@@ -29,6 +29,10 @@ from .pricing import BATCH_DISCOUNT, RATES_AS_OF, cost_usd, rate_for
 DEFAULT_MAX_SPEND_PER_RUN_USD = 2.00
 DEFAULT_MAX_SPEND_LIFETIME_USD = 20.00
 
+# Bumped whenever the on-disk shape changes. A reader refuses anything higher
+# than it understands; see _read_lifetime.
+LIFETIME_FORMAT_VERSION = 2
+
 LIFETIME_LEDGER_NAME = "spend_ledger_lifetime.json"
 RUN_LEDGER_NAME = "spend_ledger.json"
 
@@ -467,8 +471,23 @@ def _env_float(name: str, override: float | None, default: float) -> float:
 
 
 def _read_lifetime(path: Path) -> dict[str, Any]:
+    """Read the lifetime ledger, refusing anything this reader cannot vouch for.
+
+    Three cases, deliberately distinguished — duck-typing conflated them, and an
+    unrecognised shape arrived as a bare stack trace:
+
+    * **older, readable** — no ``format_version`` or version 1. Entries are bare
+      floats; taken through the legacy path.
+    * **current** — version 2.
+    * **newer** — version above 2. **Refused.** This is the worst failure this
+      file has: a newer writer may store committed spend under a key this
+      reader does not know, which would read as $0.00 and let a run spend
+      against a budget already gone. Nothing detects that — it is not a corrupt
+      file, it is a confidently misread one — so an older binary must refuse a
+      newer file rather than guess at it.
+    """
     if not path.exists():
-        return {"runs": {}}
+        return {"format_version": LIFETIME_FORMAT_VERSION, "runs": {}}
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError as exc:
@@ -478,7 +497,29 @@ def _read_lifetime(path: Path) -> dict[str, Any]:
             f"lifetime ledger at {path} is unreadable ({exc}); refusing to spend. "
             f"Inspect or delete it deliberately."
         ) from exc
-    data.setdefault("runs", {})
+
+    if not isinstance(data, dict):
+        raise SpendLimitExceeded(
+            f"lifetime ledger at {path} is a {type(data).__name__}, not an object; "
+            f"refusing to spend."
+        )
+
+    version = data.get("format_version", 1)
+    if not isinstance(version, int) or version > LIFETIME_FORMAT_VERSION:
+        raise SpendLimitExceeded(
+            f"lifetime ledger at {path} declares format_version {version!r}, newer "
+            f"than this build understands (version {LIFETIME_FORMAT_VERSION}). "
+            f"Refusing to spend: a newer file read with older assumptions is not a "
+            f"corrupt file, it is a confidently misread one. Upgrade, or move the "
+            f"file aside deliberately."
+        )
+
+    runs = data.setdefault("runs", {})
+    if not isinstance(runs, dict):
+        raise SpendLimitExceeded(
+            f"lifetime ledger at {path} has a {type(runs).__name__} where 'runs' "
+            f"should be an object; refusing to spend."
+        )
     return data
 
 
@@ -489,19 +530,37 @@ def _read_lifetime_total(path: Path) -> float:
     result yet. Counting only settled spend let it vanish, so the next run
     believed the budget was untouched.
     """
-    return sum(_entry_usd(e, "committed_usd") for e in _read_lifetime(path)["runs"].values())
+    runs = _read_lifetime(path)["runs"]
+    return sum(_entry_usd(e, "committed_usd", path, k) for k, e in runs.items())
 
 
-def _entry_usd(entry: Any, key: str) -> float:
-    """Read one lifetime entry, tolerating the pre-commitment format.
+def _entry_usd(entry: Any, key: str, path: Path | None = None, run_key: str = "") -> float:
+    """Read one lifetime entry, tolerating the pre-commitment format only.
 
-    Entries written before commitments existed are a bare settled float. They
-    are read as committed: under-counting would hand a later run budget that
-    was already spent, and the lifetime file exists precisely to survive a
-    format change rather than reset to zero on one.
+    Entries written before commitments existed are a bare settled float (or
+    int). They are read as committed: under-counting would hand a later run
+    budget that was already spent, and the lifetime file exists precisely to
+    survive a format change rather than reset to zero on one.
+
+    Anything else RAISES. A string entry silently coercing to a number, or a
+    null becoming a TypeError, are the same class of bug as everything else
+    found on this file: a plausible figure, or a bare stack trace, where there
+    should have been a refusal naming the problem.
     """
     if isinstance(entry, dict):
-        return float(entry.get(key, entry.get("actual_usd", 0.0)))
+        value = entry.get(key, entry.get("actual_usd", 0.0))
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            raise SpendLimitExceeded(
+                f"lifetime ledger at {path}: run {run_key!r} has a "
+                f"{type(value).__name__} for {key!r}; refusing to spend."
+            )
+        return float(value)
+    if isinstance(entry, bool) or not isinstance(entry, (int, float)):
+        raise SpendLimitExceeded(
+            f"lifetime ledger at {path}: run {run_key!r} is a "
+            f"{type(entry).__name__}, not a spend record or a legacy number; "
+            f"refusing to spend rather than guessing at its value."
+        )
     return float(entry)
 
 
@@ -536,12 +595,17 @@ def _write_lifetime(
         "unsettled_commitments": unsettled,
         "updated_at": _now(),
     }
+    data["format_version"] = LIFETIME_FORMAT_VERSION
     data["total_committed_usd"] = round(
-        sum(_entry_usd(e, "committed_usd") for e in data["runs"].values()), 6
+        sum(_entry_usd(e, "committed_usd", path, k) for k, e in data["runs"].items()), 6
     )
     data["total_settled_usd"] = round(
-        sum(_entry_usd(e, "actual_usd") for e in data["runs"].values()), 6
+        sum(_entry_usd(e, "actual_usd", path, k) for k, e in data["runs"].items()), 6
     )
+    # The legacy key is dropped rather than carried stale. Leaving it in place
+    # left two totals in the file where one was a lie, and a human or a tool
+    # reading it would reasonably trust the wrong one.
+    data.pop("total_usd", None)
     data["updated_at"] = _now()
     _atomic_write(path, json.dumps(data, indent=2))
 
