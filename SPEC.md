@@ -1,0 +1,188 @@
+# NYC Sidewalk Shed Audit — Specification
+
+Status: active. Supersedes the original prototype design.
+
+## 1. The inversion
+
+The prototype treated camera vision as primary and permit records as a lookup.
+That is backwards, and measurably so: the bundled legacy permit CSV is an export
+of DOB's retired BIS system, whose sidewalk-shed rows stop at issuance
+2020-05-01. Nothing in it is current, so "visible shed + lapsed permit" reduced
+to "a shed exists in Manhattan". The permit join contributed no information.
+
+**Permit records are primary. Vision is corroboration.**
+
+The product leads with a fact computable citywide, at zero inference cost, with
+no camera coverage and no API key: **how long each sidewalk shed has stood.**
+
+> **Headline, measured not estimated:** **9,581 currently-unexpired Sidewalk
+> Shed permits across 7,804 distinct buildings (BINs)** — `rbx6-tga4`, snapshot
+> 2026-08-16. Including Supported and Suspended Scaffold work types the figure
+> is 18,603 unexpired permits.
+
+Duration is the story. Illegality is a rare, heavily caveated secondary flag.
+
+## 2. Locked decisions
+
+1. **Live BIN-keyed ingest.** Primary source is `rbx6-tga4` (DOB NOW: Build –
+   Approved Permits), filtered to work types Sidewalk Shed, Supported Scaffold,
+   Suspended Scaffold. Also `xubg-57si` (DOB NOW Safety – Facades / FISP).
+   `ipu4-2q9a`, the bundled CSVs, and the `2jy7-cddj` view are **historical
+   only** — see §6.
+2. **Duration leads.** Illegality is secondary and always caveated.
+3. **Camera-level screening is the unit of prediction.** Vision output is a
+   review task — "camera C shows a shed; here are the N buildings in radius and
+   their permit coverage" — never an unvalidated building-level claim.
+4. **No human-labelled eval set exists.** Consequence, binding on all output:
+   **zero accuracy, precision, recall, or probability-styled confidence values
+   anywhere** — not in the UI, JSON, CSV, logs, or docs. Vision is presented as
+   an unvalidated triage aid.
+5. **Spend envelope: $20 lifetime, $2 per run, enforced by hard abort in code**
+   before the first real API call. Not by discipline.
+
+## 3. Data model
+
+Keyed on **BIN** (BBL fallback), per `(BIN, work_type)`:
+
+- Build an interval `[issued_date, expired_date]` from **every** row — Initial
+  and Renewal alike. The renewal chain *is* the legality record; the old
+  `_dedupe_latest_permits` path destroyed exactly that and is deleted, not
+  patched.
+- Merge overlapping and adjacent intervals into **coverage spans**; the holes
+  between spans are **gaps**.
+- Derive: `first_permit_date`, `total_covered_days`, `days_since_last_expiry`,
+  `n_renewals`, `n_gaps`, `longest_gap_days`, `covered_on(date) -> bool`.
+- Interval start is `issued_date`, not `approved_date`. Null rates on the shed
+  corpus are 7 rows for `issued_date` against 22 for `approved_date`, so
+  `issued_date` is both the semantically correct field and the better-populated
+  one. Rows with a null start are excluded from spans and counted.
+- **`covered_on(observation_date)` is the only field any legality-adjacent
+  logic may consult.**
+
+### 3.1 `permit_status` and what counts as coverage
+
+The full domain on `rbx6-tga4` is exactly two values, dataset-wide across all
+985k rows, not merely the shed subset:
+
+| Status | All work types | Shed work types | Shed rows unexpired today |
+|---|---|---|---|
+| `Signed-off` | 627,330 | 111,886 | 2,105 |
+| `Permit Issued` | 357,539 | 64,948 | 16,498 |
+
+Consequences:
+
+- **There is no `In Process` or `Revoked` here.** Those are BIS / `ipu4-2q9a`
+  values. This dataset contains only approved permits by construction, so the
+  "exclude in-flight filings" rule has nothing to operate on. **No
+  filing-in-flight signal is available from this source** — obtaining one means
+  ingesting a job-filings dataset, which is out of scope for Phase 1 and noted
+  here so the gap is not mistaken for an oversight.
+- Both statuses count as coverage for their full `[issued_date, expired_date]`
+  interval. The exclusion set stays configurable and its applied count is
+  recorded in `run_meta.json`, so a future status value cannot enter the corpus
+  silently.
+
+**`Signed-off` assumption (unresolved in the data).** The Socrata metadata gives
+no description for `permit_status`, so the semantics are not settled by the
+docs. Sign-off and expiry are demonstrably independent: 2,105 shed permits are
+signed off yet still unexpired, across 1,418 BINs. `rbx6-tga4` carries **no
+sign-off date column**, so the alternative reading — that authorisation ends at
+sign-off rather than at expiry — is not computable from this source.
+
+We therefore adopt the **conservative reading: a signed-off permit provides
+coverage through its full interval.** Conservative here means the reading that
+emits *fewer* coverage gaps and so makes fewer accusations, consistent with §5
+and §7. `Signed-off` is additionally surfaced as its own signal rather than
+folded into either bucket: a shed observed standing under a signed-off permit —
+work reported complete — is among the most interesting observations available,
+and it belongs in the dossier as a question for a reviewer, not as a finding.
+
+FISP (`xubg-57si`) joins on BIN: `current_status` (SAFE / SWARMP / UNSAFE / no
+report on file), `cycle`, last `filing_date`.
+
+## 4. Case categories
+
+Ten categories replace the prototype's five. Each carries an evidence class —
+`records`, `pixels`, or `both` — so the UI can show what a case rests on.
+
+| Category | Evidence | Trigger |
+|---|---|---|
+| `long_standing_shed` | records | coverage span >= 5 years |
+| `extended_duration_shed` | records | coverage span >= 1 year, < 5 years |
+| `high_renewal_count` | records | >= 4 permit sequences |
+| `coverage_gap_observed` | records | one or more gaps between spans |
+| `no_active_facade_work` | records | long-standing, no open FISP, last status SAFE |
+| `unsafe_condition_on_file` | records | FISP status UNSAFE or SWARMP |
+| `signed_off_permit_unexpired` | records | latest permit `Signed-off` yet unexpired — work reported complete (§3.1) |
+| `structure_visible_after_last_permit_expiry` | both | shed observed after last expiry (Phase 3) |
+| `structure_observed_coverage_unknown` | both | shed observed, no records matched (Phase 3) |
+| `permit_churn_by_operator` | records | aggregate by permittee / owner |
+
+`structure_observed_coverage_unknown` **must** carry a match-failure reason:
+`no_geocode`, `outside_radius`, or `dataset_not_loaded`. Absence of a match is a
+data gap — **low** priority, never a high-priority illegality signal.
+
+## 5. Language rules
+
+Enforced everywhere, including code comments, JSON values, and CSV cells.
+
+- Use: **observed**, **on file**, **no matching record found**, **coverage**.
+- Never: **illegal**, **violation**, **unpermitted**, **offender**.
+
+Every camera-derived claim carries a visible **"camera bearing unknown"**
+caveat. Every dossier carries a provenance block (which dataset and snapshot
+date produced each field) and an uncertainty block stating what the dossier does
+**not** establish.
+
+## 6. Data provenance and known gaps
+
+| Dataset | Role | Known limitation |
+|---|---|---|
+| `rbx6-tga4` DOB NOW Approved Permits | **primary** | DOB NOW era only; predates ~2020 not covered |
+| `xubg-57si` DOB NOW FISP | facade status | filing-cycle cadence, not real time |
+| `ipu4-2q9a` DOB Permit Issuance (BIS) | historical | shed rows frozen at issuance 2020-05-01 |
+| `nyc_*.csv` bundled exports | historical | BIS exports; same 2020 ceiling |
+| `2jy7-cddj` Sidewalk Sheds view | **unusable** | saved query 400s on a dropped column, and is backed by the frozen BIS data above |
+
+Null rates in the primary source (shed work types, 176,834 rows): `bin` 0,
+`issued_date` 7, `approved_date` 22, `expired_date` 638, `latitude` 1,445. Rows
+lacking the fields a computation needs are counted and surfaced, never silently
+dropped.
+
+**Historical sources are retained, not deleted.** `ipu4-2q9a`, the bundled CSVs
+and `2jy7-cddj` stay loadable behind an explicit historical mode, and are
+**never valid for present-tense claims**. Any output derived from them is
+labelled with its source and its 2020 ceiling. `2jy7-cddj` is documented here
+specifically so it is not re-adopted later: it is not a live table but a saved
+view over the frozen BIS data, and its stored query selects a column that no
+longer exists, so every API call against it returns HTTP 400.
+
+`rbx6-tga4` carries native `latitude`, `longitude` and `bbl`, which removes the
+BIN-to-coordinate geocoding step anticipated for Phase 3. The Phase 3
+instrumentation stays regardless — `permits_loaded` / `geocoded` / `indexed`
+counts and the geocode-rate floor — because its purpose is catching silent
+corpus loss, which is precisely the failure the old matcher exhibited when it
+dropped null-coordinate permits at index time without a count.
+
+## 7. Non-goals
+
+- **No legal determination.** Output is a candidate list for human review. A
+  case is a question, not a finding.
+- **No accuracy claims.** See decision 4. Ranking uses per-camera agreement
+  rate across frames, never model self-reported confidence.
+- **No building-level attribution from a camera without pose.** Cameras have no
+  known bearing; a shed in frame cannot be assigned to one building.
+- **No geocoding in Phase 1.** BIN-keyed records are sufficient for the entire
+  duration analysis. Geocoding enters only at the Phase 3 camera join.
+
+## 8. Delivery phases
+
+- **Phase 1 — permit timeline core.** Citywide duration report over all sheds.
+  No camera, no API key, $0. Ships before any vision work.
+- **Phase 2 — spend guardrail and detector swap.** Ledger and hard abort first,
+  then a pluggable detector on the Message Batches API.
+- **Phase 3 — camera corroboration.** k-of-n temporal confirmation, honest
+  match-failure reporting, geocode-rate floor below which no "no matching
+  record found" case is emitted.
+- **Phase 4 — review UI site dossier.** Timeline strip, FISP panel, parties,
+  visual evidence, provenance, uncertainty, and a visible spend ledger.
