@@ -489,10 +489,20 @@ def _read_lifetime_total(path: Path) -> float:
     result yet. Counting only settled spend let it vanish, so the next run
     believed the budget was untouched.
     """
-    return sum(
-        float(entry.get("committed_usd", entry.get("actual_usd", 0.0)))
-        for entry in _read_lifetime(path)["runs"].values()
-    )
+    return sum(_entry_usd(e, "committed_usd") for e in _read_lifetime(path)["runs"].values())
+
+
+def _entry_usd(entry: Any, key: str) -> float:
+    """Read one lifetime entry, tolerating the pre-commitment format.
+
+    Entries written before commitments existed are a bare settled float. They
+    are read as committed: under-counting would hand a later run budget that
+    was already spent, and the lifetime file exists precisely to survive a
+    format change rather than reset to zero on one.
+    """
+    if isinstance(entry, dict):
+        return float(entry.get(key, entry.get("actual_usd", 0.0)))
+    return float(entry)
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -527,10 +537,10 @@ def _write_lifetime(
         "updated_at": _now(),
     }
     data["total_committed_usd"] = round(
-        sum(float(e.get("committed_usd", 0.0)) for e in data["runs"].values()), 6
+        sum(_entry_usd(e, "committed_usd") for e in data["runs"].values()), 6
     )
     data["total_settled_usd"] = round(
-        sum(float(e.get("actual_usd", 0.0)) for e in data["runs"].values()), 6
+        sum(_entry_usd(e, "actual_usd") for e in data["runs"].values()), 6
     )
     data["updated_at"] = _now()
     _atomic_write(path, json.dumps(data, indent=2))

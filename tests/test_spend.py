@@ -400,3 +400,16 @@ def test_every_rate_carries_its_own_provenance():
         assert rate.verified_on, f"{model_id} has no verification date"
         assert rate.source.startswith("https://"), f"{model_id} has no source URL"
     assert RATES_AS_OF == min(r.verified_on for r in RATES.values())
+
+
+def test_a_legacy_lifetime_ledger_is_read_not_reset(tmp_path):
+    """The file predates commitments, when a run's entry was a bare float.
+    Failing to read it would hand the next run budget that was already spent —
+    the lifetime file exists precisely to survive this."""
+    cache = tmp_path / "cache"
+    cache.mkdir(parents=True)
+    (cache / "spend_ledger_lifetime.json").write_text(
+        json.dumps({"runs": {"old-run": 3.25}, "total_usd": 3.25})
+    )
+    led = SpendLedger.create("new-run", tmp_path / "run", cache)
+    assert led.lifetime_before_run_usd == pytest.approx(3.25)

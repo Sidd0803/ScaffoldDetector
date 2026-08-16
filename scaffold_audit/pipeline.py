@@ -25,7 +25,7 @@ from typing import Any
 
 from .config import load_settings
 from .detector import Detector, build_detector, frames_to_requests
-from .frames import collect_frames, triage_frames
+from .frames import MANIFEST_NAME, collect_frames, downscale_frame, triage_frames, write_manifest
 from .models import Detection
 from .pricing import RATES_AS_OF
 from .spend import SpendLedger, SpendLimitExceeded, summarise_entries
@@ -50,7 +50,8 @@ def run_screening(args: argparse.Namespace) -> Path:
     as_of = date.fromisoformat(args.as_of) if args.as_of else date.today()
 
     # 1. Tier 0: free, so it runs before anything can be billed.
-    frames = collect_frames(Path(args.frame_dir) if args.frame_dir else settings.local_frame_dir)
+    frame_dir = Path(args.frame_dir) if args.frame_dir else settings.local_frame_dir
+    frames = collect_frames(frame_dir)
     triage = triage_frames(frames)
     kept = triage.kept[: args.limit] if args.limit else triage.kept
     print(
@@ -58,6 +59,29 @@ def run_screening(args: argparse.Namespace) -> Path:
         f"{triage.dropped_count} dropped ({triage.to_dict()['dropped_by_reason']})",
         flush=True,
     )
+
+    # Freeze the kept set. The eval sample is drawn from one named run's
+    # universe, so it has to be recorded before anything downstream can move.
+    write_manifest(triage, run_dir / MANIFEST_NAME, run_id)
+
+    # Downscale the oversized frames rather than submitting them. Only 24 of
+    # 964 exceed the cap, but one 4K frame alone costs 41x a corpus-mode frame
+    # for no gain on a "is a large structure present" task — and once they are
+    # downscaled, every frame in the corpus tokenises identically on both model
+    # resolution tiers, so the tier distinction stops applying here at all.
+    submit_paths = kept
+    downscaled_count = 0
+    if triage.oversized:
+        oversized = set(triage.oversized)
+        prepared_dir = run_dir / "prepared_frames"
+        submit_paths = []
+        for path in kept:
+            if path.name in oversized:
+                submit_paths.append(downscale_frame(path, prepared_dir / path.name))
+                downscaled_count += 1
+            else:
+                submit_paths.append(path)
+        print(f"tier0: downscaled {downscaled_count} oversized frame(s)", flush=True)
 
     # 2. The guardrail, before any request.
     ledger = SpendLedger.create(
@@ -70,7 +94,7 @@ def run_screening(args: argparse.Namespace) -> Path:
     detector: Detector = build_detector(settings, ledger=ledger, tier="tier1")
 
     # 3. Screen.
-    requests = frames_to_requests(kept)
+    requests = frames_to_requests(submit_paths)
     results = detector.detect_batch(requests)
 
     rows: list[dict[str, Any]] = []
@@ -83,7 +107,9 @@ def run_screening(args: argparse.Namespace) -> Path:
         for detection in result.detections:
             rows.append(observation_row(request.frame_id, request.camera_name, detection))
 
-    write_outputs(run_dir, rows, triage, ledger, errors, run_id, as_of, detector)
+    write_outputs(
+        run_dir, rows, triage, ledger, errors, run_id, as_of, detector, downscaled_count
+    )
     print(
         f"screened {len(requests)} frames, {len(rows)} observations, "
         f"{len(errors)} errors, ${ledger.run_actual_usd:.4f} spent",
@@ -101,6 +127,7 @@ def write_outputs(
     run_id: str,
     as_of: date,
     detector: Detector,
+    downscaled_count: int = 0,
 ) -> None:
     (run_dir / "observations.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
     fields = ["frame_id", "camera_name", "label", "box_2d", "evidence", "camera_bearing"]
@@ -117,7 +144,8 @@ def write_outputs(
                 "as_of": as_of.isoformat(),
                 "generated_at": datetime.now(UTC).isoformat(),
                 "detector": {"name": detector.name, "model": detector.model_id},
-                "tier0": triage.to_dict(),
+                "tier0": {**triage.to_dict(), "frames_downscaled_for_submission": downscaled_count},
+                "frame_manifest": MANIFEST_NAME,
                 "observations": len(rows),
                 "label_counts": dict(Counter(row["label"] for row in rows)),
                 "frames_with_errors": len(errors),
@@ -140,6 +168,9 @@ def write_outputs(
                     "Camera bearing is unknown, so a structure in frame cannot be attributed "
                     "to a specific building.",
                     "Single-frame screening. Multi-frame confirmation arrives in Phase 3.",
+                    "Oversized frames are downscaled to a 1568px long edge before "
+                    "submission, after which every frame in this corpus tokenises "
+                    "identically on both model resolution tiers.",
                 ],
             },
             indent=2,
