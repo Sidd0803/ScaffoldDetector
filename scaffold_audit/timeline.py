@@ -162,6 +162,32 @@ class Timeline:
         """
         return max((span.days for span in self.spans), default=0)
 
+    def age_since_first_permit_days(self, as_of: date) -> int:
+        """Days from the first permit to ``as_of``, **ignoring gaps**.
+
+        This is a different question from :attr:`longest_span_days`, not a
+        different estimate of the same one:
+
+        * *age since first permit* — "how long has this site been shedded?"
+          It is what DOB's public shed map reports.
+        * *continuous coverage* — "how long has this shed been continuously
+          permitted?" It breaks at any gap.
+
+        A site with 8 years since its first permit but 3 years of continuous
+        coverage is more interesting than either figure alone, so both ship and
+        the definition travels next to each number. Continuous coverage
+        mechanically yields fewer long-standing sites, which is the direction
+        the definitional difference predicts.
+        """
+        first = self.first_permit_date
+        if first is None or as_of < first:
+            return 0
+        return (as_of - first).days + 1
+
+    def coverage_shortfall_days(self, as_of: date) -> int:
+        """How much of the site's history is *not* covered by a single span."""
+        return max(0, self.age_since_first_permit_days(as_of) - self.longest_span_days)
+
     @property
     def n_permits(self) -> int:
         return len(self.records)
@@ -254,6 +280,11 @@ class Timeline:
             if self.last_expiry_date
             else None,
             "total_covered_days": self.total_covered_days,
+            # Two age metrics, deliberately both present and explicitly named.
+            # They answer different questions and are not interchangeable.
+            "continuous_coverage_days": self.longest_span_days,
+            "age_since_first_permit_days": self.age_since_first_permit_days(as_of),
+            "coverage_shortfall_days": self.coverage_shortfall_days(as_of),
             "longest_span_days": self.longest_span_days,
             "covered_on_as_of": self.covered_on(as_of),
             "days_since_last_expiry": self.days_since_last_expiry(as_of),

@@ -188,15 +188,38 @@ def summarise(
 ) -> dict[str, Any]:
     currently_covered = [t for t in timelines if t.covered_on(as_of)]
     durations = sorted((t.longest_span_days for t in currently_covered), reverse=True)
+    ages = sorted(
+        (t.age_since_first_permit_days(as_of) for t in currently_covered), reverse=True
+    )
     return {
         "buildings_with_any_shed_history": len({t.building_key for t in timelines}),
         "timelines": len(timelines),
         "currently_covered_timelines": len(currently_covered),
         "currently_covered_buildings": len({t.building_key for t in currently_covered}),
-        "median_current_duration_days": durations[len(durations) // 2] if durations else 0,
-        "mean_current_duration_days": round(sum(durations) / len(durations)) if durations else 0,
-        "currently_covered_over_1y": sum(1 for d in durations if d >= EXTENDED_DURATION_DAYS),
-        "currently_covered_over_5y": sum(1 for d in durations if d >= LONG_STANDING_DAYS),
+        "duration_metric_definitions": {
+            "continuous_coverage_days": (
+                "Longest unbroken stretch of permit coverage. Breaks at any gap. "
+                "Answers: how long has this shed been continuously permitted?"
+            ),
+            "age_since_first_permit_days": (
+                "Days from the first permit to as_of, ignoring gaps. This is what "
+                "DOB's public shed map reports. Answers: how long has this site "
+                "been shedded?"
+            ),
+        },
+        "median_continuous_coverage_days": durations[len(durations) // 2] if durations else 0,
+        "mean_continuous_coverage_days": round(sum(durations) / len(durations)) if durations else 0,
+        "median_age_since_first_permit_days": ages[len(ages) // 2] if ages else 0,
+        "mean_age_since_first_permit_days": round(sum(ages) / len(ages)) if ages else 0,
+        "currently_covered_over_1y_continuous": sum(
+            1 for d in durations if d >= EXTENDED_DURATION_DAYS
+        ),
+        "currently_covered_over_5y_continuous": sum(
+            1 for d in durations if d >= LONG_STANDING_DAYS
+        ),
+        "currently_covered_over_5y_since_first_permit": sum(
+            1 for a in ages if a >= LONG_STANDING_DAYS
+        ),
         "sites_emitted": len(sites),
         "sites_scope": "all coverage history"
         if include_historical

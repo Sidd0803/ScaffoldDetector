@@ -29,6 +29,30 @@ reproducible from the cached pull.
 
 Duration is the story. Illegality is a rare, heavily caveated secondary flag.
 
+**Two duration metrics, both shipped, never interchangeable.** They answer
+different questions, so the definition travels next to the number everywhere
+either appears:
+
+| | Definition | Median | Mean | 5+ years |
+|---|---|---|---|---|
+| `continuous_coverage_days` | longest unbroken stretch; **breaks at any gap** | 366 | 546 | **286** |
+| `age_since_first_permit_days` | first permit to today, **ignoring gaps** — what DOB's public shed map reports | 497 | 884 | **2,789** |
+
+The gap between them is itself a finding: a site with eight years since its
+first permit but three years of continuous coverage is more interesting than
+either figure alone, and `coverage_shortfall_days` records the difference.
+Continuous coverage mechanically yields fewer long-standing sites, which is
+exactly the direction the definitional difference predicts — so a smaller count
+here is not a contradiction of a larger published one.
+
+**Our unit is buildings with coverage in force. DOB counts sheds/structures.**
+One building can carry several shed permits and one shed can span buildings, so
+figures with different denominators are not in conflict; they are different
+measurements.
+
+**Every figure in this document is computed over our own pull.** No externally
+reported figure is restated here as fact.
+
 ## 2. Locked decisions
 
 1. **Live BIN-keyed ingest.** Primary source is `rbx6-tga4` (DOB NOW: Build –
@@ -122,8 +146,37 @@ interpretive assumption in the pipeline, and it is therefore repeated in
 `run_meta.json["limitations"]` and in the README rather than living only here —
 a reader of run output should not have to find SPEC to encounter it.
 
-FISP (`xubg-57si`) joins on BIN: `current_status` (SAFE / SWARMP / UNSAFE / no
-report on file), `cycle`, last `filing_date`.
+### 3.2 Facade filings (FISP)
+
+FISP (`xubg-57si`) joins on BIN: `current_status`, `cycle`, last `filing_date`.
+
+**Coverage caveat, carried by every facade-based claim.** Only **4,470 of 9,789**
+buildings with coverage in force match any FISP filing at all. FISP applies to
+buildings of six storeys and above, so an absent filing is a scope fact, never a
+clean bill of health.
+
+**Naming discipline.** A joined population is named as what it is. These are
+*shed-covered buildings whose latest facade filing is X* — never "SWARMP
+buildings". The distinction matters because the join is heavily non-uniform:
+
+| Population | UNSAFE | SWARMP |
+|---|---|---|
+| all filings | 5,748 | 32,204 |
+| latest filing per BIN | 1,769 | 6,101 |
+| ...intersected with shed-covered buildings | 1,399 | 1,627 |
+
+**That non-uniformity is a finding, not an artefact.** 79% of UNSAFE buildings
+have a shed (1,399/1,769) against 27% of SWARMP buildings (1,627/6,101) — a shed
+*is* the remedy for an unsafe facade. The two datasets independently describe
+the same reality, which is corroboration rather than a filtering error.
+
+**Status severity.** UNSAFE is treated as high and SWARMP as medium, because
+SWARMP describes defects expected to become a threat within five years and is
+explicitly *not* a current hazard, while UNSAFE describes a present one. Base
+rates support the split: SWARMP is 37% of all filings and UNSAFE 6.6%, so SWARMP
+is the routine outcome. The expansion "Safe With A Repair and Maintenance
+Program" is **corroborated across independent secondary sources but not
+primary-sourced** — see §6.
 
 ## 4. Case categories
 
@@ -188,6 +241,53 @@ instrumentation stays regardless — `permits_loaded` / `geocoded` / `indexed`
 counts and the geocode-rate floor — because its purpose is catching silent
 corpus loss, which is precisely the failure the old matcher exhibited when it
 dropped null-coordinate permits at index time without a count.
+
+## 6.1 Source provenance and what could not be verified
+
+Claims here are marked by how they were established, because "computed over our
+corpus" and "read in a secondary source" are not the same kind of fact.
+
+**The 2019 filing cliff — measured, with an inferred explanation.** That legacy
+shed filings stop around 2019-2020 is *measured* directly over the corpus:
+`ipu4-2q9a` shed rows reach a maximum issuance date of 2020-05-01. That the
+cause is the DOB NOW migration is an *inference* — strongly corroborated, since
+`rbx6-tga4` carries 176,834 live shed and scaffold rows, so the filings
+demonstrably moved there, but it is an inference nonetheless.
+
+**FISP status definitions — corroborated, not primary-sourced.** `nyc.gov`
+returns HTTP 403 to automated fetches from this environment (bot filtering, not
+authentication), and `xubg-57si`'s Socrata column descriptions are empty. No DOB
+primary source for the status semantics was obtainable. The definitions used
+here agree across several independent secondary sources. Recorded because the
+same obstacle will recur for anyone re-verifying DOB semantics later.
+
+## 6.2 What an evaluation of the vision layer will not license
+
+Written before labels exist, so the limits are pre-registered rather than
+chosen after seeing results:
+
+1. **No building-level claim.** Labels are frame-level; attribution is unsolved.
+2. **No corpus-wide recall or accuracy figure.** The negative sample is
+   conditioned on shed-adjacent cameras by design.
+3. **No subgroup claim** — per-resolution, per-borough, per-weather,
+   per-camera. No stratum is powered for one.
+4. **No model comparison.** Separating 90% from 85% needs roughly 685 labels per
+   arm; the diagnostic sample is diagnostic only.
+5. **No claim about frames outside the frozen tier-0 manifest.**
+6. **No transfer to live or current frames.** The corpus is a single rain
+   capture, so weather and time-of-day generalisation is untested.
+7. **Not a legality determination.**
+8. **Any interval covers sampling error only.** It does not cover labeller
+   error, and with a single labeller there is no inter-rater reliability at all.
+
+A further caveat specific to the camera-attributable subset: only a small
+minority of cameras have exactly one in-force shed within radius, and those
+cameras are a **biased sample** — a building that is the only shed within 150m
+differs systematically in street density and block type from one among eight.
+An over-count rate measured there **cannot** be extrapolated citywide, and
+**radius is a proxy for visibility**: no line-of-sight, occlusion, or building
+height is modelled. A citywide revision rate is not measurable from this data
+and no percentage implying one may be published.
 
 ## 7. Non-goals
 
