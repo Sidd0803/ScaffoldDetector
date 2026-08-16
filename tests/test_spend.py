@@ -350,3 +350,26 @@ def test_lifetime_ledger_is_written_atomically(tmp_path):
     leftovers = list(led.lifetime_ledger_path.parent.glob("*.tmp*"))
     assert leftovers == []
     json.loads(led.lifetime_ledger_path.read_text())  # parses
+
+
+def test_no_path_leaks_a_reservation_permanently(tmp_path):
+    """A leaked reservation would slowly starve the budget with phantom spend
+    and present as the cap malfunctioning. Every terminal path — settle+close,
+    cancel, and close-with-unsettled — must return committed spend to settled."""
+    led = ledger(tmp_path, run_usd=10.0, lifetime_usd=100.0)
+
+    settled = led.preflight("t1", TIER_1_MODEL, 1_000, 100, requests=5)
+    for _ in range(5):
+        led.settle(settled, input_tokens=1_000, output_tokens=20, requests=1)
+    led.close_commitment(settled)
+
+    cancelled = led.preflight("t2", TIER_1_MODEL, 1_000, 100, requests=5)
+    led.cancel_commitment(cancelled)
+
+    partial = led.preflight("t3", TIER_1_MODEL, 1_000, 100, requests=5)
+    led.settle(partial, input_tokens=1_000, output_tokens=20, requests=1)
+    led.close_commitment(partial)
+
+    assert led.run_estimated_usd == 0.0
+    assert led.run_committed_usd == pytest.approx(led.run_actual_usd)
+    assert all(c.closed_at is not None for c in led.commitments)

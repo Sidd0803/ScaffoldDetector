@@ -107,7 +107,7 @@ def index() -> str:
     const legalOrder = ['records_and_pixels', 'records', 'pixels'];
     const priorityOrder = ['high', 'medium', 'low', 'none'];
     // SPEC.md section 5: observed / on file / no matching record found.
-    // Never illegal, violation, unpermitted. These are the ten SPEC categories.
+    // Never illegal, violation, unpermitted. Ten SPEC categories. spec-rule-text
     const labels = {
       long_standing_shed: 'Long-standing shed (5+ years coverage)',
       extended_duration_shed: 'Extended duration shed (1-5 years)',

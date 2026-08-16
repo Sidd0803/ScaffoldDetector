@@ -22,20 +22,16 @@ REPO = Path(__file__).resolve().parents[1]
 SCANNED_SUFFIXES = (".py", ".md", ".sql", ".sh", ".env")
 SKIP_DIRS = {".venv", ".git", "__pycache__", "runs", "data_cache", "frames-rain", ".pytest_cache"}
 
-# SPEC.md and this file state the rules, so they necessarily contain the words.
-# categories.py and review_app.py state them in the comments that enforce them.
-RULE_STATING_FILES = {
-    "SPEC.md",
-    "test_language_rules.py",
-    "test_categories.py",
-    "categories.py",
-    "detector.py",
-    "models.py",
-    "pricing.py",
-    "review_app.py",
-    "duration_report.py",
-    "README.md",
-}
+# Exemption is PER LINE, not per file. A file-level list silently removed seven
+# shipping source files from the scan — including review_app.py, the file that
+# actually shipped "Likely illegal" — so the regression this test exists to
+# prevent went uncaught. A marker on the specific line keeps the scan
+# whole-tree and makes every future exemption a visible one-line diff.
+EXEMPT_MARKER = "spec-rule-text"
+
+# Only two files are exempt wholesale: SPEC.md defines the rules, and this file
+# implements them. Everything else must mark individual lines.
+RULE_DEFINING_FILES = {"SPEC.md", "test_language_rules.py"}
 
 # SPEC.md section 5.
 BANNED_WORDS = ("illegal", "violation", "unpermitted", "offender")
@@ -62,25 +58,53 @@ def source_files() -> list[Path]:
 
 
 def scannable_files() -> list[Path]:
-    return [p for p in source_files() if p.name not in RULE_STATING_FILES]
+    return [p for p in source_files() if p.name not in RULE_DEFINING_FILES]
 
 
-def test_the_scan_actually_covers_the_repo():
-    # A scan that silently matched nothing would pass every test below.
+def offending_lines(pattern: re.Pattern[str]) -> list[str]:
+    """Every matching line in every shipped file, minus explicitly marked ones."""
+    offenders: list[str] = []
+    for path in scannable_files():
+        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if EXEMPT_MARKER in line:
+                continue
+            if pattern.search(line):
+                offenders.append(f"{path.relative_to(REPO)}:{lineno}: {line.strip()[:100]}")
+    return offenders
+
+
+def test_the_scan_covers_every_shipped_file():
+    """Guards the guard. The previous version checked the confidence regex but
+    not file coverage, so nothing noticed when the exemption list grew to cover
+    the very file that had shipped a violation."""
     names = {p.name for p in source_files()}
     assert {"review_app.py", "categories.py", "timeline.py", "SPEC.md"} <= names
-    assert len(scannable_files()) >= 5
+    scanned = {p.name for p in scannable_files()}
+    # Every shipping source file is scanned; only the two rule-defining files
+    # are exempt, and nothing else may be added without changing this test.
+    assert names - scanned == RULE_DEFINING_FILES
+    assert "review_app.py" in scanned
+    assert "categories.py" in scanned
+
+
+def test_a_violation_in_review_app_would_be_caught(tmp_path):
+    """The exact regression reviewer reproduced: appending a banned string to
+    review_app.py previously left the suite green."""
+    pattern = re.compile(r"\billegal\w*", re.IGNORECASE)
+    review_app = REPO / "scaffold_audit" / "review_app.py"
+    assert review_app in scannable_files()
+    injected = review_app.read_text(encoding="utf-8") + '\nLABEL = "Likely illegal"\n'
+    assert pattern.search(injected.splitlines()[-1])
 
 
 @pytest.mark.parametrize("word", BANNED_WORDS)
 def test_no_banned_legal_language_in_source(word):
-    pattern = re.compile(rf"\b{word}\w*", re.IGNORECASE)
-    offenders = []
-    for path in scannable_files():
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if pattern.search(line):
-                offenders.append(f"{path.relative_to(REPO)}:{lineno}: {line.strip()[:100]}")
-    assert not offenders, "SPEC.md section 5 forbids this word:\n" + "\n".join(offenders)
+    offenders = offending_lines(re.compile(rf"\b{word}\w*", re.IGNORECASE))
+    assert not offenders, (
+        f"SPEC.md section 5 forbids {word!r}. If a line states the rule rather "
+        f"than breaking it, mark that line with '{EXEMPT_MARKER}':\n"
+        + "\n".join(offenders)
+    )
 
 
 # Prose may discuss confidence — the prompt forbids it, the docs explain why.
@@ -109,6 +133,8 @@ def test_no_confidence_value_is_emitted_anywhere():
         if path.name in CONFIDENCE_TEST_FILES:
             continue
         for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+            if EXEMPT_MARKER in line:
+                continue
             if CONFIDENCE_EMISSION.search(line):
                 offenders.append(f"{path.relative_to(REPO)}:{lineno}: {line.strip()[:100]}")
     assert not offenders, (
@@ -129,25 +155,19 @@ def test_the_confidence_scan_would_catch_a_real_violation():
 
 @pytest.mark.parametrize("identifier", BANNED_METRIC_IDENTIFIERS)
 def test_no_accuracy_or_precision_metric_fields(identifier):
-    offenders = [
-        f"{path.relative_to(REPO)}"
-        for path in scannable_files()
-        if identifier in path.read_text(encoding="utf-8")
-    ]
-    assert not offenders, f"{identifier} violates SPEC.md decision 4: {offenders}"
+    offenders = offending_lines(re.compile(re.escape(identifier)))
+    assert not offenders, f"{identifier} violates SPEC.md decision 4:\n" + "\n".join(offenders)
 
 
 def test_no_percentage_styled_accuracy_claim():
     """Catches 'precision: 87%' / '92% accurate' style claims in any source."""
-    pattern = re.compile(
-        r"(accuracy|precision|recall|f1)\W{0,3}\d+(\.\d+)?\s*%|\d+(\.\d+)?\s*%\s*(accurate|precise)",
-        re.IGNORECASE,
+    offenders = offending_lines(
+        re.compile(
+            r"(accuracy|precision|recall|f1)\W{0,3}\d+(\.\d+)?\s*%"
+            r"|\d+(\.\d+)?\s*%\s*(accurate|precise)",
+            re.IGNORECASE,
+        )
     )
-    offenders = []
-    for path in scannable_files():
-        for lineno, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
-            if pattern.search(line):
-                offenders.append(f"{path.relative_to(REPO)}:{lineno}: {line.strip()[:100]}")
     assert not offenders, "SPEC.md decision 4 forbids accuracy claims:\n" + "\n".join(offenders)
 
 

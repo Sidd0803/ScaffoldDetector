@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .categories import (
+    assess_priority,
     churn_permittees,
     classify_timeline,
     dominant_permittee,
@@ -61,14 +62,15 @@ def build_site_records(
         findings = classify_timeline(timeline, as_of, fisp=fisp)
         if not findings:
             continue
-        top_priority = min(
-            (PRIORITY_ORDER.get(finding.priority, 3) for finding in findings), default=3
-        )
+        # Derived from the site, not min() over per-category constants — under
+        # which any low category that co-emits with a high one was unreachable.
+        assessment = assess_priority(timeline, as_of, fisp=fisp)
         permittee = dominant_permittee(timeline)
         sites.append(
             {
                 "site_id": f"{timeline.building_key}:{timeline.work_type}",
-                "priority": ["high", "medium", "low"][min(top_priority, 2)],
+                "priority": assessment.priority,
+                "priority_assessment": assessment.to_dict(),
                 "categories": [finding.category for finding in findings],
                 "findings": [finding.to_dict() for finding in findings],
                 "timeline": timeline.to_dict(as_of),
@@ -200,6 +202,11 @@ def summarise(
         if include_historical
         else "coverage in force on as_of",
         "priority_counts": dict(Counter(site["priority"] for site in sites)),
+        "priority_model": (
+            "Derived from site facts (coverage duration, facade filing status, "
+            "gap length, renewal count, sign-off), not from per-category constants. "
+            "Each site records its score and the drivers behind it."
+        ),
         "category_counts": dict(
             Counter(category for site in sites for category in site["categories"])
         ),

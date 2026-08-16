@@ -4,8 +4,8 @@ Every finding carries an evidence class - ``records``, ``pixels`` or ``both`` -
 so the review UI can show what a case actually rests on.
 
 Language rules are binding here (SPEC.md section 5): findings say *observed*,
-*on file* and *no matching record found*. They never say illegal, violation or
-unpermitted. A case is a question for a reviewer, not a determination.
+*on file* and *no matching record found*. They never say illegal, violation or  spec-rule-text
+unpermitted (spec-rule-text). A case is a question for a reviewer, not a determination.
 """
 
 from __future__ import annotations
@@ -40,7 +40,7 @@ FISP_CONDITION_STATUSES = frozenset({FISP_UNSAFE_STATUS, FISP_SWARMP_STATUS})
 FISP_NO_MATCH_REASON = "building_not_in_fisp_scope_or_no_filing"
 
 # Reasons a camera observation could not be tied to a permit record. An absent
-# match is a data gap, never an illegality signal (SPEC.md section 4).
+# match is a data gap, never an illegality signal (SPEC.md section 4). spec-rule-text
 MATCH_FAILURE_REASONS = ("no_geocode", "outside_radius", "dataset_not_loaded")
 
 # Number of distinct buildings a permittee must hold long-standing coverage on
@@ -87,6 +87,105 @@ def rank_within_priority(timeline: Timeline) -> tuple[int, int, int]:
         -timeline.n_renewals,
         -timeline.longest_gap_days,
     )
+
+
+# --- site priority -----------------------------------------------------------
+#
+# Priority is derived from the SITE, not taken as min() over per-category
+# constants. Under the old scheme a category's priority was a hardcoded
+# constant and the site took the minimum, so any "low" category that could only
+# fire alongside a "high" one was unreachable by construction — first churn,
+# then facade_status_not_on_file, both with the identical defect. Moving which
+# category is low never fixed it, because the mechanism was the problem: a
+# three-valued field with one unreachable value is a two-valued field with a
+# misleading name.
+#
+# Weights are integers so a site's band is explainable: the drivers are
+# reported alongside the score, and a reviewer can see what put a case where.
+
+WEIGHT_LONG_STANDING = 6  # >= 5y, enough on its own to reach high
+WEIGHT_MULTI_YEAR = 4  # >= 3y
+WEIGHT_EXTENDED = 2  # >= 1y
+WEIGHT_FISP_UNSAFE = 4
+WEIGHT_FISP_SWARMP = 2
+WEIGHT_LONG_GAP = 2  # a gap of half a year or more
+WEIGHT_GAP = 1
+WEIGHT_MANY_RENEWALS = 2  # >= 8
+WEIGHT_RENEWALS = 1  # >= HIGH_RENEWAL_COUNT
+WEIGHT_SIGNED_OFF_UNEXPIRED = 1
+
+HIGH_SCORE = 6
+MEDIUM_SCORE = 3
+
+MULTI_YEAR_DAYS = 3 * DAYS_PER_YEAR
+LONG_GAP_DAYS = DAYS_PER_YEAR // 2
+MANY_RENEWALS = 8
+
+
+@dataclass(frozen=True)
+class PriorityAssessment:
+    priority: str
+    score: int
+    drivers: list[str]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {"priority": self.priority, "score": self.score, "drivers": self.drivers}
+
+
+def assess_priority(
+    timeline: Timeline, as_of: date, fisp: FispRecord | None = None
+) -> PriorityAssessment:
+    """Derive a site's priority band from the site's own facts."""
+    score = 0
+    drivers: list[str] = []
+    duration = timeline.longest_span_days
+
+    if duration >= LONG_STANDING_DAYS:
+        score += WEIGHT_LONG_STANDING
+        drivers.append(f"coverage {duration}d (>= 5 years)")
+    elif duration >= MULTI_YEAR_DAYS:
+        score += WEIGHT_MULTI_YEAR
+        drivers.append(f"coverage {duration}d (>= 3 years)")
+    elif duration >= EXTENDED_DURATION_DAYS:
+        score += WEIGHT_EXTENDED
+        drivers.append(f"coverage {duration}d (>= 1 year)")
+
+    if fisp is not None and fisp.current_status == FISP_UNSAFE_STATUS:
+        score += WEIGHT_FISP_UNSAFE
+        drivers.append("facade filing on file reports UNSAFE")
+    elif fisp is not None and fisp.current_status == FISP_SWARMP_STATUS:
+        score += WEIGHT_FISP_SWARMP
+        drivers.append("facade filing on file reports SWARMP")
+
+    if timeline.n_gaps and not timeline.has_unbounded_records:
+        if timeline.longest_gap_days >= LONG_GAP_DAYS:
+            score += WEIGHT_LONG_GAP
+            drivers.append(f"longest coverage gap {timeline.longest_gap_days}d")
+        else:
+            score += WEIGHT_GAP
+            drivers.append(f"{timeline.n_gaps} coverage gap(s) observed")
+
+    if timeline.n_renewals >= MANY_RENEWALS:
+        score += WEIGHT_MANY_RENEWALS
+        drivers.append(f"{timeline.n_renewals} renewals on file")
+    elif timeline.n_renewals >= HIGH_RENEWAL_COUNT:
+        score += WEIGHT_RENEWALS
+        drivers.append(f"{timeline.n_renewals} renewals on file")
+
+    if timeline.signed_off_but_unexpired(as_of):
+        score += WEIGHT_SIGNED_OFF_UNEXPIRED
+        drivers.append("latest permit signed off, window still open")
+
+    # An unmatched facade filing contributes nothing in either direction. It is
+    # a gap in our records, and a gap is not evidence (SPEC.md section 4).
+
+    if score >= HIGH_SCORE:
+        priority = "high"
+    elif score >= MEDIUM_SCORE:
+        priority = "medium"
+    else:
+        priority = "low"
+    return PriorityAssessment(priority=priority, score=score, drivers=drivers)
 
 
 def classify_timeline(

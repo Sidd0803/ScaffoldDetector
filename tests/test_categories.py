@@ -20,7 +20,7 @@ from .test_timeline import d, permit
 AS_OF = d("2026-08-16")
 
 # SPEC.md section 5. These must not appear in any user-visible string.
-BANNED_WORDS = ("illegal", "violation", "unpermitted", "offender")
+BANNED_WORDS = ("illegal", "violation", "unpermitted", "offender")  # spec-rule-text
 
 
 def fisp(status: str, bin_: str = "1000001") -> FispRecord:
@@ -311,3 +311,77 @@ def test_every_finding_has_a_valid_priority():
 def test_every_declared_category_has_a_valid_evidence_class():
     assert set(ALL_CATEGORIES.values()) <= {"records", "pixels", "both"}
     assert len(ALL_CATEGORIES) == 12
+
+
+# --- F1: priority is derived from the site, not min() over constants ---
+
+
+def timeline_for(records):
+    return build_timeline("1000001", "Sidewalk Shed", records)
+
+
+def test_all_three_priority_bands_are_reachable():
+    """The original defect was structural, not a matter of which category was
+    low: site priority was min() over per-category constants, so any low
+    category that could only fire alongside a high one was unreachable. Two
+    different categories were tried in the low slot and both inherited it."""
+    from scaffold_audit.categories import assess_priority
+
+    long_standing = assess_priority(
+        timeline_for([permit("2015-01-01", "2026-01-01")]), AS_OF, fisp=fisp("UNSAFE")
+    )
+    # A three-year shed, or a one-year shed on a building with a facade repair
+    # programme on file. Two years with nothing else is the baseline condition
+    # for this corpus, not a distinguishing one, so it lands low by design.
+    mid = assess_priority(
+        timeline_for([permit("2023-01-01", "2026-06-01")]), AS_OF, fisp=None
+    )
+    weak = assess_priority(
+        timeline_for([permit("2026-06-01", "2026-09-01", status="Signed-off")]), AS_OF
+    )
+    assert long_standing.priority == "high"
+    assert mid.priority == "medium"
+    assert weak.priority == "low"
+    assert {long_standing.priority, mid.priority, weak.priority} == {"high", "medium", "low"}
+
+
+def test_a_long_standing_shed_reaches_high_on_duration_alone():
+    """Duration is the product; it must not need a facade filing to rank."""
+    from scaffold_audit.categories import assess_priority
+
+    assessment = assess_priority(
+        timeline_for([permit("2015-01-01", "2026-01-01")]), AS_OF, fisp=None
+    )
+    assert assessment.priority == "high"
+
+
+def test_a_data_gap_does_not_change_the_band():
+    """An unmatched facade filing is absence of evidence, so it must not move
+    a site up or down (SPEC.md section 4)."""
+    from scaffold_audit.categories import assess_priority
+
+    records = [permit("2024-01-01", "2026-01-01")]
+    with_match = assess_priority(timeline_for(records), AS_OF, fisp=fisp("SAFE"))
+    without = assess_priority(timeline_for(records), AS_OF, fisp=None)
+    assert with_match.score == without.score
+
+
+def test_unsafe_outranks_swarmp_at_equal_duration():
+    from scaffold_audit.categories import assess_priority
+
+    records = [permit("2025-01-01", "2026-06-01")]
+    unsafe = assess_priority(timeline_for(records), AS_OF, fisp=fisp("UNSAFE"))
+    swarmp = assess_priority(timeline_for(records), AS_OF, fisp=fisp("SWARMP"))
+    assert unsafe.score > swarmp.score
+
+
+def test_the_band_explains_itself():
+    """A reviewer must be able to see what put a case where it is."""
+    from scaffold_audit.categories import assess_priority
+
+    assessment = assess_priority(
+        timeline_for([permit("2015-01-01", "2026-01-01")]), AS_OF, fisp=fisp("UNSAFE")
+    )
+    assert assessment.drivers
+    assert any("coverage" in d for d in assessment.drivers)
+    assert any("UNSAFE" in d for d in assessment.drivers)
