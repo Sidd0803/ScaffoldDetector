@@ -42,21 +42,21 @@ def write_frame(directory: Path, name: str, size: int, fill: bytes = b"x") -> Pa
 def test_undersized_frames_are_dropped(tmp_path):
     write_frame(tmp_path, "live.jpg", MIN_FRAME_BYTES + 1)
     write_frame(tmp_path, "offline.jpg", 4173, fill=b"y")
-    triage = triage_frames(collect_frames(tmp_path))
+    triage = triage_frames(collect_frames(tmp_path), check_pixels=False)
     assert [p.name for p in triage.kept] == ["live.jpg"]
     assert triage.dropped[DROP_UNDERSIZED] == ["offline.jpg"]
 
 
 def test_frame_exactly_at_the_threshold_is_kept(tmp_path):
     write_frame(tmp_path, "edge.jpg", MIN_FRAME_BYTES)
-    assert len(triage_frames(collect_frames(tmp_path)).kept) == 1
+    assert len(triage_frames(collect_frames(tmp_path), check_pixels=False).kept) == 1
 
 
 def test_byte_identical_frames_are_deduplicated(tmp_path):
     for name in ("a.jpg", "b.jpg", "c.jpg"):
         write_frame(tmp_path, name, MIN_FRAME_BYTES + 10, fill=b"z")
     write_frame(tmp_path, "different.jpg", MIN_FRAME_BYTES + 10, fill=b"q")
-    triage = triage_frames(collect_frames(tmp_path))
+    triage = triage_frames(collect_frames(tmp_path), check_pixels=False)
     assert len(triage.kept) == 2
     assert sorted(triage.dropped[DROP_DUPLICATE]) == ["b.jpg", "c.jpg"]
 
@@ -65,7 +65,7 @@ def test_frames_without_a_candidate_building_are_dropped(tmp_path):
     write_frame(tmp_path, "has_building.jpg", MIN_FRAME_BYTES + 1, fill=b"a")
     write_frame(tmp_path, "midtown_tunnel.jpg", MIN_FRAME_BYTES + 1, fill=b"b")
     triage = triage_frames(
-        collect_frames(tmp_path), cameras_with_candidates={"has_building"}
+        collect_frames(tmp_path), cameras_with_candidates={"has_building"}, check_pixels=False
     )
     assert [p.name for p in triage.kept] == ["has_building.jpg"]
     assert triage.dropped[DROP_NO_CANDIDATE_BUILDING] == ["midtown_tunnel.jpg"]
@@ -73,13 +73,13 @@ def test_frames_without_a_candidate_building_are_dropped(tmp_path):
 
 def test_candidate_filter_is_skipped_when_not_supplied(tmp_path):
     write_frame(tmp_path, "anything.jpg", MIN_FRAME_BYTES + 1)
-    assert len(triage_frames(collect_frames(tmp_path), cameras_with_candidates=None).kept) == 1
+    assert len(triage_frames(collect_frames(tmp_path), cameras_with_candidates=None, check_pixels=False).kept) == 1
 
 
 def test_triage_reports_every_dropped_frame_by_name(tmp_path):
     write_frame(tmp_path, "dead.jpg", 100)
     write_frame(tmp_path, "live.jpg", MIN_FRAME_BYTES + 1)
-    payload = triage_frames(collect_frames(tmp_path)).to_dict()
+    payload = triage_frames(collect_frames(tmp_path), check_pixels=False).to_dict()
     assert payload["frames_kept"] == 1
     assert payload["frames_dropped"] == 1
     assert payload["dropped_frames"][DROP_UNDERSIZED] == ["dead.jpg"]
@@ -445,3 +445,65 @@ def test_a_failure_reading_results_leaves_the_commitment_open(tmp_path):
         detector.detect_batch(requests_for(tmp_path, count=3))
     assert ledger.commitments[-1].closed_at is None
     assert ledger.run_committed_usd > 0
+
+
+# --- tier 0 final rules and the frozen manifest ---
+
+
+def test_an_undecodable_frame_is_dropped_not_submitted(tmp_path):
+    """The API would reject it, and the failure would arrive as a batch error
+    rather than as a fact about the corpus."""
+    from scaffold_audit.frames import DROP_UNDECODABLE
+
+    write_frame(tmp_path, "corrupt.jpg", MIN_FRAME_BYTES + 100, fill=b"\xff\xd8notjpeg")
+    triage = triage_frames(collect_frames(tmp_path))
+    assert triage.kept == []
+    assert triage.dropped[DROP_UNDECODABLE] == ["corrupt.jpg"]
+
+
+def test_pixel_checks_can_be_skipped(tmp_path):
+    write_frame(tmp_path, "any.jpg", MIN_FRAME_BYTES + 1)
+    assert len(triage_frames(collect_frames(tmp_path), check_pixels=False).kept) == 1
+
+
+def test_manifest_round_trips(tmp_path):
+    from scaffold_audit.frames import verify_manifest, write_manifest
+
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    for index in range(3):
+        write_frame(frames, f"f{index}.jpg", MIN_FRAME_BYTES + index, fill=bytes([index + 1]))
+    triage = triage_frames(collect_frames(frames), check_pixels=False)
+    manifest = tmp_path / "frame_manifest.json"
+    payload = write_manifest(triage, manifest, run_id="r1")
+    assert payload["frame_count"] == 3
+    assert verify_manifest(manifest, frames)["verified"] == 3
+
+
+def test_manifest_refuses_a_changed_universe(tmp_path):
+    """A sample drawn against a different universe is not a smaller sample, it
+    is a different experiment."""
+    from scaffold_audit.frames import ManifestMismatch, verify_manifest, write_manifest
+
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    write_frame(frames, "f0.jpg", MIN_FRAME_BYTES + 1, fill=b"a")
+    manifest = tmp_path / "m.json"
+    write_manifest(triage_frames(collect_frames(frames), check_pixels=False), manifest, "r1")
+
+    write_frame(frames, "f0.jpg", MIN_FRAME_BYTES + 1, fill=b"b")  # same name, new bytes
+    with pytest.raises(ManifestMismatch, match="1 changed"):
+        verify_manifest(manifest, frames)
+
+
+def test_manifest_refuses_a_missing_frame(tmp_path):
+    from scaffold_audit.frames import ManifestMismatch, verify_manifest, write_manifest
+
+    frames = tmp_path / "frames"
+    frames.mkdir()
+    write_frame(frames, "f0.jpg", MIN_FRAME_BYTES + 1)
+    manifest = tmp_path / "m.json"
+    write_manifest(triage_frames(collect_frames(frames), check_pixels=False), manifest, "r1")
+    (frames / "f0.jpg").unlink()
+    with pytest.raises(ManifestMismatch, match="1 missing"):
+        verify_manifest(manifest, frames)

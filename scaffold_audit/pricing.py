@@ -30,9 +30,7 @@ from dataclasses import dataclass
 from typing import Any, Iterable
 
 RATES_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
-# Kept for the ledger's provenance block. Per-entry `verified_on` is the
-# authoritative stamp; this is the oldest of them.
-RATES_AS_OF = "2026-08-16"
+_RATES_AS_OF_PLACEHOLDER = "2026-08-16"  # replaced below, once RATES exists
 
 # The Message Batches API is billed at half the standard rate.
 BATCH_DISCOUNT = 0.5
@@ -78,6 +76,10 @@ RATES: dict[str, ModelRate] = {
 # No rate here is time-boxed. Kept as an explicit empty mapping so a future
 # promotional rate has an obvious home and is not smuggled into RATES.
 PROMOTIONAL_RATES: dict[str, dict[str, Any]] = {}
+
+# Derived, not asserted: the oldest per-entry verification date. Computing it
+# removes the drift possibility rather than catching it in a test after the fact.
+RATES_AS_OF = min(rate.verified_on for rate in RATES.values())
 
 # Tier 1 screens every candidate frame cheaply; tier 2 re-reads only the frames
 # tier 1 called positive. Both run through the Batches API.
