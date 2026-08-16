@@ -45,6 +45,24 @@ containing quotes/backticks.
 Keep Slack/colab messages short. Put long plans or findings in the final answer
 or ask `builder` to write a project file when a durable artifact is needed.
 
+## State Skills
+
+Two user-level skills handle project memory. They are model-invoked, and can
+also be run directly as `/document-state` and `/checkpoint-for-restart`.
+
+- `document-state` — the periodic, verified checkpoint. Inspects git, tests,
+  and the fleet before writing, then updates `PROJECT_STATE.md` and the durable
+  topic files (`SPEC.md`, `NEXT_STEPS.md`).
+- `checkpoint-for-restart` — the terse pre-restart snapshot. Run it before any
+  restart or `ccs model` switch, since those drop live context.
+
+Neither one shrinks the live context window. They write files so that context
+survives a restart; only restarting (or the built-in `/compact`) reclaims the
+window itself.
+
+Durable state for this project belongs in `PROJECT_STATE.md` and `SPEC.md`, not
+in Slack history or tmux scrollback.
+
 ## Web Research
 
 Research agents should use available web search/fetch tools when claims depend
