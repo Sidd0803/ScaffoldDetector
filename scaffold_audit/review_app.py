@@ -104,25 +104,27 @@ def index() -> str:
   <script>
     let cases = [], selected = null, runMeta = {};
     const byId = (id) => document.getElementById(id);
-    const legalOrder = ['likely_illegal', 'needs_investigation', 'needs_review', 'likely_permitted', 'no_visual_violation', 'no_action'];
+    const legalOrder = ['records_and_pixels', 'records', 'pixels'];
     const priorityOrder = ['high', 'medium', 'low', 'none'];
+    // SPEC.md section 5: observed / on file / no matching record found.
+    // Never illegal, violation, unpermitted. These are the ten SPEC categories.
     const labels = {
-      likely_illegal: 'Likely illegal',
-      needs_investigation: 'Needs investigation',
-      needs_review: 'Needs review',
-      likely_permitted: 'Likely permitted',
-      no_visual_violation: 'No visible violation',
-      no_action: 'No action',
-      likely_illegal_visible_lapsed: 'Visible scaffold + lapsed permit',
-      likely_permitted_visible_active: 'Visible scaffold + active permit',
-      needs_investigation_visible_no_permit_match: 'Visible scaffold + no permit match',
-      no_visual_violation_lapsed_record: 'Lapsed record, no scaffold detected',
-      needs_review_uncertain_visual: 'Uncertain visual detection',
-      visible_lapsed_scaffold: 'Visible scaffold + lapsed permit',
-      visible_active_permit: 'Visible scaffold + active permit',
-      visible_no_nearby_permit: 'Visible scaffold + no permit match',
-      lapsed_permit_no_visual: 'Lapsed record, no scaffold detected',
-      ambiguous_scaffold: 'Uncertain visual detection'
+      long_standing_shed: 'Long-standing shed (5+ years coverage)',
+      extended_duration_shed: 'Extended duration shed (1-5 years)',
+      high_renewal_count: 'High renewal count',
+      coverage_gap_observed: 'Coverage gap observed',
+      no_active_facade_work: 'No active facade work on file',
+      unsafe_condition_on_file: 'Unsafe facade condition on file',
+      facade_condition_on_file: 'Facade repair program on file',
+      long_standing_with_facade_condition: 'Long-standing shed with facade condition on file',
+      signed_off_permit_unexpired: 'Signed off, permit window still open',
+      permit_churn_by_operator: 'Permittee holds long-standing coverage elsewhere',
+      structure_visible_after_last_permit_expiry: 'Structure observed after last coverage ended',
+      structure_observed_coverage_unknown: 'Structure observed, no matching record found',
+      facade_status_not_on_file: 'No facade filing matched (data gap)',
+      records: 'Records',
+      pixels: 'Camera',
+      records_and_pixels: 'Records and camera'
     };
     function label(value) {
       return labels[value] || String(value || '').replaceAll('_', ' ');
@@ -130,19 +132,20 @@ def index() -> str:
     async function load() {
       cases = await (await fetch('/api/cases')).json();
       try { runMeta = await (await fetch('/api/run-meta')).json(); } catch { runMeta = {}; }
-      cases = cases.map(c => ({...c, legal_status: c.legal_status || inferLegalStatus(c.category)}));
+      cases = cases.map(c => ({...c, legal_status: c.legal_status || inferEvidenceClass(c.category)}));
       renderRunMeta();
       renderSummary();
       fillFilters();
       renderList();
     }
-    function inferLegalStatus(category) {
-      if (category === 'visible_lapsed_scaffold') return 'likely_illegal';
-      if (category === 'visible_active_permit') return 'likely_permitted';
-      if (category === 'visible_no_nearby_permit') return 'needs_investigation';
-      if (category === 'lapsed_permit_no_visual') return 'no_visual_violation';
-      if (category === 'ambiguous_scaffold') return 'needs_review';
-      return 'no_action';
+    // Evidence class replaces the retired legal-status axis: what a case rests
+    // on (records, pixels, or both), never a verdict about the structure.
+    const EVIDENCE_BY_CATEGORY = {
+      structure_visible_after_last_permit_expiry: 'records_and_pixels',
+      structure_observed_coverage_unknown: 'records_and_pixels'
+    };
+    function inferEvidenceClass(category) {
+      return EVIDENCE_BY_CATEGORY[category] || 'records';
     }
     function fillFilters() {
       const legal = ['all', ...[...new Set(cases.map(c => c.legal_status))].sort((a, b) => legalOrder.indexOf(a) - legalOrder.indexOf(b))];
@@ -190,7 +193,7 @@ def index() -> str:
       const d = selected.detection, p = selected.nearest_permit;
       const box = d ? d.box_2d : null;
       const boxHtml = box ? `<div class="box" style="top:${box[0]/10}%;left:${box[1]/10}%;height:${(box[2]-box[0])/10}%;width:${(box[3]-box[1])/10}%"></div>` : '';
-      byId('detail').innerHTML = `<div class="workspace"><div class="imageWrap"><img src="${imageUrl(selected)}" />${boxHtml}</div><div class="panel"><h2>${label(selected.legal_status)}</h2><dl><dt>Category</dt><dd>${label(selected.category)}</dd><dt>Priority</dt><dd>${selected.priority}</dd><dt>Camera</dt><dd>${selected.camera.name}</dd><dt>Borough</dt><dd>${selected.camera.area}</dd><dt>Reason</dt><dd>${selected.rationale}</dd><dt>Detection</dt><dd>${d ? `${d.label}, ${d.confidence}: ${d.evidence}` : 'None'}</dd><dt>Permit</dt><dd>${p ? `${p.permit_id} (${p.status_bucket}), expires ${p.expiration_date}, ${p.distance_m}m away` : 'No nearby permit'}</dd><dt>Address</dt><dd>${p ? p.address : ''}</dd></dl><textarea id="notes" placeholder="Reviewer notes"></textarea><div class="actions"><button class="action primary" onclick="review('confirmed')">Confirm</button><button class="action" onclick="review('rejected')">Reject</button><button class="action" onclick="review('field_check')">Field check</button><button class="action" onclick="review('bad_match')">Bad permit match</button></div></div></div>`;
+      byId('detail').innerHTML = `<div class="workspace"><div class="imageWrap"><img src="${imageUrl(selected)}" />${boxHtml}</div><div class="panel"><h2>${label(selected.legal_status)}</h2><dl><dt>Category</dt><dd>${label(selected.category)}</dd><dt>Priority</dt><dd>${selected.priority}</dd><dt>Camera</dt><dd>${selected.camera.name}</dd><dt>Borough</dt><dd>${selected.camera.area}</dd><dt>Reason</dt><dd>${selected.rationale}</dd><dt>Detection</dt><dd>${d ? `${d.label}: ${d.evidence}` : 'None'}</dd><dt>Permit</dt><dd>${p ? `${p.permit_id} (${p.status_bucket}), expires ${p.expiration_date}, ${p.distance_m}m away` : 'No nearby permit'}</dd><dt>Address</dt><dd>${p ? p.address : ''}</dd></dl><textarea id="notes" placeholder="Reviewer notes"></textarea><div class="actions"><button class="action primary" onclick="review('confirmed')">Confirm</button><button class="action" onclick="review('rejected')">Reject</button><button class="action" onclick="review('field_check')">Field check</button><button class="action" onclick="review('bad_match')">Bad permit match</button></div></div></div>`;
       renderList();
     }
     window.review = async function(decision) {

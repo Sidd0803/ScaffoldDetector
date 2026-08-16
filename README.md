@@ -61,81 +61,64 @@ Also present: `frames-rain/`, a local cache of 964 NYC DOT camera snapshots, and
 live camera metadata at `https://webcams.nyctmc.org/api/cameras/`. Both are
 Phase 3 inputs.
 
-## Phase 2+ (superseded sections below)
+## Phase 2: vision screening
 
-Everything from here down describes the original camera-first prototype and is
-being reworked. The Gemini detector is scheduled for removal in Phase 2.
-
-## Local Development Without GCP Credentials
+Screens camera frames through the Message Batches API under a hard spend cap.
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
-bash scripts/run_local_mock.sh 100
-RUN_DIR="$(ls -td runs/* | head -1)" uvicorn scaffold_audit.review_app:app --reload --port 8080
+# Free, deterministic, no API key. Makes no visual claim.
+python -m scaffold_audit.pipeline --run-id demo
+
+# Real screening. Aborts before the first request if the estimate does not fit.
+DETECTOR_MODE=claude MAX_SPEND_USD=2.00 python -m scaffold_audit.pipeline
 ```
 
-Open `http://127.0.0.1:8080`.
+**The spend guardrail is code, not discipline.** Before each tier, the cost is
+estimated from a real `count_tokens` call times the pinned rate, and the run
+aborts if that estimate would breach either cap. Two ledgers are enforced:
 
-`DETECTOR_MODE=mock` is intentionally deterministic so the app can be developed before credentials are added. It does not make real visual claims.
+| Cap | Default | Env var |
+|---|---|---|
+| Per run | $2.00 | `MAX_SPEND_USD` |
+| Lifetime | $20.00 | `MAX_LIFETIME_SPEND_USD` |
 
-By default the pipeline deduplicates historical permit rows and keeps the latest scaffold permit per building/work type. Set `DEDUPE_PERMITS=false` only when you want raw issuance-level matching.
+The per-run ledger is written to `runs/<run-id>/spend_ledger.json` with every
+estimate and every actual; the lifetime ledger lives in `data_cache/` and is
+counted across runs. An unreadable lifetime ledger fails closed — if we cannot
+prove we are under the cap, we do not spend. Estimates use `max_tokens` as the
+output bound, so they are upper bounds rather than guesses.
 
-## Gemini / Vertex AI Mode
+Tier 0 hygiene runs first because it is free: of the 964 bundled frames, 16 are
+under 8KB (camera-offline placeholders, including one group of 5 byte-identical
+files), leaving 948 to screen.
 
-Once GCP auth is available:
+Prompt caching is deliberately unused — the prompt is ~300 tokens, below the
+cacheable minimum on every model here, so a breakpoint would silently never
+cache while reading as an optimisation.
 
-```bash
-export GOOGLE_CLOUD_PROJECT="your-project-id"
-export GCP_LOCATION="global"
-export DETECTOR_MODE="gemini"
-export GEMINI_MODEL="gemini-2.5-flash"
-python3 -m scaffold_audit.pipeline --live
-```
+## Superseded: GCP deployment
 
-The app uses the Vertex AI Gemini API through `google-genai`.
-
-## GCP Deployment
-
-The intended demo deployment uses one container image for both the batch job and the review app.
+The sections below describe the original camera-first prototype. The Vertex AI
+detector has been removed — its credential is dead and its interface could
+express neither batching nor a spend ledger. The deployment scripts still
+reference it and are pending rework.
 
 ```bash
 source gcp/project.env
 bash scripts/preflight_gcp.sh
 bash scripts/deploy_gcp.sh
-gcloud run jobs execute scaffold-audit-job --region "$REGION" --wait
 ```
 
-This repo is currently configured for project `cloudrun-hack26nyc-4321` in `gcp/project.env`.
+See `gcp/runbook.md`. Set `ALLOW_UNAUTHENTICATED=false` before deploy if the
+review UI should require IAM auth.
 
-If preflight reports stale credentials, refresh them first:
+## Review UI
 
 ```bash
-gcloud auth login
-gcloud auth application-default login
+RUN_DIR="$(ls -td runs/* | head -1)" uvicorn scaffold_audit.review_app:app --reload --port 8080
 ```
 
-See `gcp/runbook.md` for required roles and the exact deployment flow.
-
-The deploy script:
-
-- enables the required APIs,
-- creates an Artifact Registry Docker repository,
-- creates `gs://$PROJECT_ID-scaffold-audit` if needed,
-- uploads the local permit CSV to `gs://$PROJECT_ID-scaffold-audit/data/permits.csv`,
-- creates a Cloud Run Job that pulls live DOT images, calls Gemini, and writes to `gs://$PROJECT_ID-scaffold-audit/runs/latest`,
-- deploys the review UI pointed at that GCS run.
-
-Set `ALLOW_UNAUTHENTICATED=false` before deploy if the review UI should require IAM auth.
-
-## GCP Shape
-
-- Cloud Run Job: runs `python3 -m scaffold_audit.pipeline --live`.
-- Cloud Storage: stores raw DOT snapshots and optional overlay images.
-- BigQuery: stores normalized cameras, permits, detections, cases, and reviews.
-- Cloud Run Service: serves the human review queue.
-- Vertex AI Gemini: performs scaffold detection and returns JSON bounding boxes.
+Open `http://127.0.0.1:8080`.
 
 ## Case Categories
 

@@ -34,9 +34,15 @@ class Permit:
 
 @dataclass(frozen=True)
 class Detection:
+    """One structure observed in one frame.
+
+    Deliberately carries no confidence or score field. No labelled evaluation set
+    exists for this tool, so any such number would be unfounded (SPEC.md decision
+    4); ranking uses cross-frame agreement instead.
+    """
+
     label: str
     box_2d: list[int]
-    confidence: float
     evidence: str
 
 

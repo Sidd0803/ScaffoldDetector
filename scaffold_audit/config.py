@@ -4,6 +4,9 @@ import os
 from dataclasses import dataclass
 from pathlib import Path
 
+from .pricing import TIER_1_MODEL
+from .spend import DEFAULT_MAX_SPEND_LIFETIME_USD, DEFAULT_MAX_SPEND_PER_RUN_USD
+
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -16,7 +19,9 @@ class Settings:
     output_dir: Path
     data_cache_dir: Path
     detector_mode: str
-    gemini_model: str
+    claude_model: str
+    max_spend_usd: float
+    max_lifetime_spend_usd: float
     gcp_project: str | None
     gcp_location: str
     match_radius_m: float
@@ -42,7 +47,11 @@ def load_settings() -> Settings:
         output_dir=Path(os.getenv("OUTPUT_DIR", str(ROOT / "runs"))),
         data_cache_dir=Path(os.getenv("DATA_CACHE_DIR", str(ROOT / "data_cache"))),
         detector_mode=os.getenv("DETECTOR_MODE", "mock").lower(),
-        gemini_model=os.getenv("GEMINI_MODEL", "gemini-2.5-flash"),
+        claude_model=os.getenv("CLAUDE_MODEL", TIER_1_MODEL),
+        max_spend_usd=float(os.getenv("MAX_SPEND_USD", str(DEFAULT_MAX_SPEND_PER_RUN_USD))),
+        max_lifetime_spend_usd=float(
+            os.getenv("MAX_LIFETIME_SPEND_USD", str(DEFAULT_MAX_SPEND_LIFETIME_USD))
+        ),
         gcp_project=os.getenv("GOOGLE_CLOUD_PROJECT") or os.getenv("GCP_PROJECT"),
         gcp_location=os.getenv("GCP_LOCATION", "global"),
         match_radius_m=float(os.getenv("MATCH_RADIUS_M", "200")),

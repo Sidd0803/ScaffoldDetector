@@ -23,6 +23,9 @@ This project is coordinated by multiple named `ccs` sessions.
 - `builder`: the only agent allowed to edit project code or project files.
 - `researcher`: read-only. Improve product/spec thinking, investigate data,
   APIs, UX options, algorithms, GCP/Gemini constraints, and best practices.
+- `researcher2`: read-only. Parallel research lane for detection/model
+  strategy, evaluation design, cost control, and alternate implementation
+  options. Coordinate findings through `main`.
 - `reviewer`: read-only. Review implementation quality, security risks,
   correctness, maintainability, test gaps, and whether code achieves the
   product goal.

@@ -11,7 +11,6 @@ CREATE TABLE IF NOT EXISTS `PROJECT_ID.scaffold_audit.cases` (
   camera_longitude FLOAT64,
   snapshot_uri STRING,
   detection_label STRING,
-  detection_confidence FLOAT64,
   detection_box_2d STRING,
   nearest_permit_id STRING,
   nearest_permit_status_bucket STRING,
