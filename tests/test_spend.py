@@ -388,3 +388,15 @@ def test_a_zero_usage_settlement_still_blocks_cancellation(tmp_path):
     with pytest.raises(ValueError, match="settled"):
         led.cancel_commitment(commitment)
     assert led.run_committed_usd > 0
+
+
+def test_every_rate_carries_its_own_provenance():
+    """A single file-level date proved only that the rates matched one
+    snapshot. When that snapshot went stale on Sonnet, the two entries the cap
+    enforces against had never been checked."""
+    from scaffold_audit.pricing import RATES, RATES_AS_OF
+
+    for model_id, rate in RATES.items():
+        assert rate.verified_on, f"{model_id} has no verification date"
+        assert rate.source.startswith("https://"), f"{model_id} has no source URL"
+    assert RATES_AS_OF == min(r.verified_on for r in RATES.values())

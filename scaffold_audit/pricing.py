@@ -29,8 +29,10 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-RATES_AS_OF = "2026-08-16"
 RATES_SOURCE = "https://platform.claude.com/docs/en/about-claude/pricing"
+# Kept for the ledger's provenance block. Per-entry `verified_on` is the
+# authoritative stamp; this is the oldest of them.
+RATES_AS_OF = "2026-08-16"
 
 # The Message Batches API is billed at half the standard rate.
 BATCH_DISCOUNT = 0.5
@@ -38,21 +40,39 @@ BATCH_DISCOUNT = 0.5
 
 @dataclass(frozen=True)
 class ModelRate:
+    """A rate and the evidence for it.
+
+    Provenance is a field rather than a comment so a future reader can check
+    each entry independently. A single file-level date proved only that the
+    rates matched one snapshot — and when that snapshot went stale on Sonnet,
+    the two entries the cap actually enforces against (Haiku 4.5 and Opus 5)
+    had never been questioned at all.
+    """
+
     model_id: str
     input_per_mtok: float
     output_per_mtok: float
+    verified_on: str
+    source: str
 
 
-# All three verified against RATES_SOURCE, fetched 2026-08-16.
 RATES: dict[str, ModelRate] = {
-    "claude-haiku-4-5": ModelRate("claude-haiku-4-5", 1.00, 5.00),
+    # TIER_1_MODEL. No drift from the previous snapshot.
+    "claude-haiku-4-5": ModelRate(
+        "claude-haiku-4-5", 1.00, 5.00, verified_on="2026-08-16", source=RATES_SOURCE
+    ),
     # $2/$10 is the standard price. Announced as introductory through
     # 2026-08-31, but RATES_SOURCE (fetched 2026-08-16) states verbatim that the
     # increase to $3/$15 "will not occur". Do not reintroduce an expiry here,
     # and do not "correct" this back to $3/$15 from a cached reference — that
     # has now been attempted twice from snapshots predating the announcement.
-    "claude-sonnet-5": ModelRate("claude-sonnet-5", 2.00, 10.00),
-    "claude-opus-5": ModelRate("claude-opus-5", 5.00, 25.00),
+    "claude-sonnet-5": ModelRate(
+        "claude-sonnet-5", 2.00, 10.00, verified_on="2026-08-16", source=RATES_SOURCE
+    ),
+    # TIER_2_MODEL. No drift from the previous snapshot.
+    "claude-opus-5": ModelRate(
+        "claude-opus-5", 5.00, 25.00, verified_on="2026-08-16", source=RATES_SOURCE
+    ),
 }
 
 # No rate here is time-boxed. Kept as an explicit empty mapping so a future
