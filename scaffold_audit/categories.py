@@ -76,14 +76,14 @@ def _years(days: int) -> str:
     return f"{days / DAYS_PER_YEAR:.1f} years"
 
 
-def rank_within_priority(timeline: Timeline) -> tuple[int, int, int]:
+def rank_within_priority(timeline: Timeline, as_of: date) -> tuple[int, int, int]:
     """Ordering key applied *within* a priority band.
 
     Priority is a coarse band; without this a 3,467-day shed and a 366-day shed
     read identically. Duration leads, because duration is the product.
     """
     return (
-        -timeline.longest_span_days,
+        -timeline.elapsed_coverage_days(as_of),
         -timeline.n_renewals,
         -timeline.longest_gap_days,
     )
@@ -138,7 +138,7 @@ def assess_priority(
     """Derive a site's priority band from the site's own facts."""
     score = 0
     drivers: list[str] = []
-    duration = timeline.longest_span_days
+    duration = timeline.elapsed_coverage_days(as_of)
 
     if duration >= LONG_STANDING_DAYS:
         score += WEIGHT_LONG_STANDING
@@ -199,7 +199,9 @@ def classify_timeline(
     Operator churn is deliberately not a finding — see ``ALL_CATEGORIES``.
     """
     findings: list[Finding] = []
-    duration = timeline.longest_span_days
+    # Elapsed, not the permit window: a window running into the future must
+    # not credit a site with time that has not happened.
+    duration = timeline.elapsed_coverage_days(as_of)
     is_long_standing = duration >= LONG_STANDING_DAYS
 
     if is_long_standing:
@@ -213,7 +215,7 @@ def classify_timeline(
                     f"{duration} days ({_years(duration)}) at this building."
                 ),
                 details={
-                    "longest_span_days": duration,
+                    "elapsed_coverage_days": duration,
                     "first_permit_date": timeline.first_permit_date.isoformat()
                     if timeline.first_permit_date
                     else None,
@@ -230,7 +232,7 @@ def classify_timeline(
                     f"Permit records on file show continuous coverage for "
                     f"{duration} days ({_years(duration)}) at this building."
                 ),
-                details={"longest_span_days": duration},
+                details={"elapsed_coverage_days": duration},
             )
         )
 
@@ -356,7 +358,7 @@ def classify_timeline(
                     f"duration and the facade condition are both on file for this building."
                 ),
                 details={
-                    "longest_span_days": duration,
+                    "elapsed_coverage_days": duration,
                     "current_status": fisp.current_status,
                     "cycle": fisp.cycle,
                 },
@@ -380,7 +382,7 @@ def classify_timeline(
                     f"is on file to account for the duration."
                 ),
                 details={
-                    "longest_span_days": duration,
+                    "elapsed_coverage_days": duration,
                     "fisp_status": fisp.current_status,
                     "fisp_matched": True,
                 },
@@ -399,7 +401,7 @@ def classify_timeline(
                     f"and says nothing about the facade's condition."
                 ),
                 details={
-                    "longest_span_days": duration,
+                    "elapsed_coverage_days": duration,
                     "fisp_matched": False,
                     "match_failure_reason": FISP_NO_MATCH_REASON,
                 },
@@ -427,13 +429,15 @@ def dominant_permittee(timeline: Timeline) -> str:
 
 
 def churn_permittees(
-    timelines: Iterable[Timeline], min_buildings: int = CHURN_MIN_BUILDINGS
+    timelines: Iterable[Timeline],
+    as_of: date,
+    min_buildings: int = CHURN_MIN_BUILDINGS,
 ) -> dict[str, int]:
     """Permittees holding long-standing coverage on ``min_buildings`` or more
     distinct buildings. Aggregate signal, computed across the whole snapshot."""
     buildings: dict[str, set[str]] = {}
     for timeline in timelines:
-        if timeline.longest_span_days < LONG_STANDING_DAYS:
+        if timeline.elapsed_coverage_days(as_of) < LONG_STANDING_DAYS:
             continue
         permittee = dominant_permittee(timeline)
         if permittee:

@@ -225,7 +225,7 @@ def test_churn_permittees_counts_distinct_long_standing_buildings():
         )
         for index in range(6)
     ]
-    assert churn_permittees(timelines)["ACME SCAFFOLD LLC"] == 6
+    assert churn_permittees(timelines, AS_OF)["ACME SCAFFOLD LLC"] == 6
 
 
 def test_churn_ignores_short_duration_buildings():
@@ -237,7 +237,7 @@ def test_churn_ignores_short_duration_buildings():
         )
         for index in range(6)
     ]
-    assert churn_permittees(timelines) == {}
+    assert churn_permittees(timelines, AS_OF) == {}
 
 
 def test_no_findings_for_an_unremarkable_short_permit():

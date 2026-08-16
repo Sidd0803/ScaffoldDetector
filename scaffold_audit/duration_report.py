@@ -83,7 +83,7 @@ def build_site_records(
                     "permittee_long_standing_buildings": churn.get(permittee, 0),
                     "permittee_holds_portfolio": permittee in churn,
                 },
-                "rank_key": list(rank_within_priority(timeline)),
+                "rank_key": list(rank_within_priority(timeline, as_of)),
             }
         )
 
@@ -126,7 +126,8 @@ def write_outputs(
         "work_type",
         "first_permit_date",
         "last_expiry_date",
-        "longest_span_days",
+        "elapsed_coverage_days",
+        "permitted_coverage_days",
         "total_covered_days",
         "covered_on_as_of",
         "days_since_last_expiry",
@@ -158,7 +159,8 @@ def write_outputs(
                     "work_type": timeline["work_type"],
                     "first_permit_date": timeline["first_permit_date"] or "",
                     "last_expiry_date": timeline["last_expiry_date"] or "",
-                    "longest_span_days": timeline["longest_span_days"],
+                    "elapsed_coverage_days": timeline["elapsed_coverage_days"],
+                    "permitted_coverage_days": timeline["permitted_coverage_days"],
                     "total_covered_days": timeline["total_covered_days"],
                     "covered_on_as_of": timeline["covered_on_as_of"],
                     "days_since_last_expiry": timeline["days_since_last_expiry"]
@@ -187,7 +189,7 @@ def summarise(
     include_historical: bool = False,
 ) -> dict[str, Any]:
     currently_covered = [t for t in timelines if t.covered_on(as_of)]
-    durations = sorted((t.longest_span_days for t in currently_covered), reverse=True)
+    durations = sorted((t.elapsed_coverage_days(as_of) for t in currently_covered), reverse=True)
     ages = sorted(
         (t.age_since_first_permit_days(as_of) for t in currently_covered), reverse=True
     )
@@ -197,9 +199,16 @@ def summarise(
         "currently_covered_timelines": len(currently_covered),
         "currently_covered_buildings": len({t.building_key for t in currently_covered}),
         "duration_metric_definitions": {
-            "continuous_coverage_days": (
-                "Longest unbroken stretch of permit coverage. Breaks at any gap. "
-                "Answers: how long has this shed been continuously permitted?"
+            "elapsed_coverage_days": (
+                "HEADLINE. Longest unbroken stretch of coverage that has actually "
+                "elapsed by as_of. Breaks at any gap, and is truncated at today so "
+                "a permit running into the future does not credit time that has not "
+                "happened. Answers: how long has this shed actually stood?"
+            ),
+            "permitted_coverage_days": (
+                "The same span including any part still to run. Answers: how long "
+                "is this authorised for? 73% of in-force windows extend past today, "
+                "by a median of 76 days, so this figure is systematically larger."
             ),
             "age_since_first_permit_days": (
                 "Days from the first permit to as_of, ignoring gaps. This is what "
@@ -207,14 +216,14 @@ def summarise(
                 "been shedded?"
             ),
         },
-        "median_continuous_coverage_days": durations[len(durations) // 2] if durations else 0,
-        "mean_continuous_coverage_days": round(sum(durations) / len(durations)) if durations else 0,
+        "median_elapsed_coverage_days": durations[len(durations) // 2] if durations else 0,
+        "mean_elapsed_coverage_days": round(sum(durations) / len(durations)) if durations else 0,
         "median_age_since_first_permit_days": ages[len(ages) // 2] if ages else 0,
         "mean_age_since_first_permit_days": round(sum(ages) / len(ages)) if ages else 0,
-        "currently_covered_over_1y_continuous": sum(
+        "currently_covered_over_1y_elapsed": sum(
             1 for d in durations if d >= EXTENDED_DURATION_DAYS
         ),
-        "currently_covered_over_5y_continuous": sum(
+        "currently_covered_over_5y_elapsed": sum(
             1 for d in durations if d >= LONG_STANDING_DAYS
         ),
         "currently_covered_over_5y_since_first_permit": sum(
@@ -258,7 +267,7 @@ def run(args: argparse.Namespace) -> Path:
 
     # Churn is measured across current coverage only, so a contractor is not
     # flagged today for a portfolio they wound down years ago.
-    churn = churn_permittees([t for t in timelines if t.covered_on(as_of)])
+    churn = churn_permittees([t for t in timelines if t.covered_on(as_of)], as_of)
     sites = build_site_records(
         timelines, as_of, fisp_by_bin, churn, include_historical=args.include_historical
     )

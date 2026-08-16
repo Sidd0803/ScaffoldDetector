@@ -348,3 +348,41 @@ def test_records_with_neither_bin_nor_bbl_are_counted():
     timelines, unkeyed = build_timelines([record])
     assert timelines == []
     assert unkeyed == 1
+
+
+# --- elapsed vs permitted coverage ---
+
+
+def test_elapsed_coverage_truncates_a_future_dated_window():
+    """The permit window routinely runs past today — 73% of in-force windows do,
+    by a median of 76 days. Reporting the window as "how long it has stood"
+    credits the site with time that has not happened."""
+    timeline = build_timeline("1", "Sidewalk Shed", [permit("2020-01-01", "2027-05-14")])
+    as_of = d("2026-08-16")
+    assert timeline.permitted_coverage_days() == 2691
+    assert timeline.elapsed_coverage_days(as_of) == 2420
+    assert timeline.future_dated_coverage_days(as_of) == 271
+
+
+def test_a_fully_elapsed_span_reports_the_same_both_ways():
+    timeline = build_timeline("1", "Sidewalk Shed", [permit("2020-01-01", "2020-12-31")])
+    as_of = d("2026-08-16")
+    assert timeline.elapsed_coverage_days(as_of) == timeline.permitted_coverage_days() == 366
+    assert timeline.future_dated_coverage_days(as_of) == 0
+
+
+def test_a_span_starting_in_the_future_contributes_no_elapsed_days():
+    timeline = build_timeline("1", "Sidewalk Shed", [permit("2027-01-01", "2027-12-31")])
+    assert timeline.elapsed_coverage_days(d("2026-08-16")) == 0
+
+
+def test_elapsed_coverage_picks_the_longest_elapsed_not_the_longest_window():
+    """A short window running far into the future must not outrank a long
+    elapsed one."""
+    records = [
+        permit("2018-01-01", "2023-01-01", permit_id="old"),   # 1827d, all elapsed
+        permit("2026-06-01", "2027-12-31", permit_id="new"),   # 578d window, 77d elapsed
+    ]
+    timeline = build_timeline("1", "Sidewalk Shed", records)
+    as_of = d("2026-08-16")
+    assert timeline.elapsed_coverage_days(as_of) == 1827

@@ -18,7 +18,8 @@ no camera coverage and no API key: **how long each sidewalk shed has stood.**
 > **Headline, regenerated from the committed snapshot:** **9,582 in-force
 > Sidewalk Shed permits across 7,805 distinct buildings (BINs)** — `rbx6-tga4`,
 > snapshot 2026-08-16. Across all three shed work types: **15,074 coverage
-> timelines across 9,789 buildings.**
+> timelines across 9,789 buildings**, of which **7,796 have stood a year or
+> more and 263 five years or more** (elapsed coverage; see below).
 
 **Coverage convention, stated once and used everywhere.** A permit is in force
 on day D when `issued_date <= D <= expired_date` — **both bounds inclusive**.
@@ -35,8 +36,16 @@ either appears:
 
 | | Definition | Median | Mean | 5+ years |
 |---|---|---|---|---|
-| `continuous_coverage_days` | longest unbroken stretch; **breaks at any gap** | 366 | 546 | **286** |
-| `age_since_first_permit_days` | first permit to today, **ignoring gaps** — what DOB's public shed map reports | 497 | 884 | **2,789** |
+| `elapsed_coverage_days` | **HEADLINE.** Longest unbroken stretch that has actually *elapsed*. Breaks at any gap, truncated at today. | 366 | 477 | **263** |
+| `permitted_coverage_days` | The same span including any part still to run. "How long is this authorised for?" | — | — | 286 |
+| `age_since_first_permit_days` | First permit to today, **ignoring gaps** — what DOB's public shed map reports | 497 | 884 | **2,789** |
+
+**Why elapsed rather than the permit window.** 73% of in-force windows extend
+past today, by a median of 76 days. Reporting the window as "how long the shed
+has stood" credits a site with time that has not happened: the longest site in
+the corpus reads 3,467 permitted days against **3,196 actually elapsed**,
+because its permit runs to 2027-05-14. Every duration threshold, priority score
+and ranking uses the elapsed figure.
 
 The gap between them is itself a finding: a site with eight years since its
 first permit but three years of continuous coverage is more interesting than

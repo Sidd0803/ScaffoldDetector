@@ -162,6 +162,38 @@ class Timeline:
         """
         return max((span.days for span in self.spans), default=0)
 
+    def elapsed_coverage_days(self, as_of: date) -> int:
+        """Longest continuous coverage **that has actually happened** by ``as_of``.
+
+        This is the duration headline. ``longest_span_days`` measures the permit
+        *window*, which routinely runs into the future — 73% of currently
+        covered timelines have a window extending past today, by a median of 76
+        days — so reporting it as "how long the shed has stood" credits the site
+        with time that has not yet elapsed. The worst case in the corpus reads
+        3,467 days against 3,196 actually elapsed, because its permit runs to
+        2027-05-14.
+
+        A span starting after ``as_of`` contributes nothing.
+        """
+        best = 0
+        for span in self.spans:
+            if span.start > as_of:
+                continue
+            best = max(best, (min(span.end, as_of) - span.start).days + 1)
+        return best
+
+    def permitted_coverage_days(self) -> int:
+        """The longest permit window, including any part still to run.
+
+        Kept and reported separately: it answers "how long is this authorised
+        for", which is a real question, but it is not "how long has it stood".
+        """
+        return self.longest_span_days
+
+    def future_dated_coverage_days(self, as_of: date) -> int:
+        """Days of the longest window that have not yet elapsed."""
+        return max(0, self.longest_span_days - self.elapsed_coverage_days(as_of))
+
     def age_since_first_permit_days(self, as_of: date) -> int:
         """Days from the first permit to ``as_of``, **ignoring gaps**.
 
@@ -186,7 +218,7 @@ class Timeline:
 
     def coverage_shortfall_days(self, as_of: date) -> int:
         """How much of the site's history is *not* covered by a single span."""
-        return max(0, self.age_since_first_permit_days(as_of) - self.longest_span_days)
+        return max(0, self.age_since_first_permit_days(as_of) - self.elapsed_coverage_days(as_of))
 
     @property
     def n_permits(self) -> int:
@@ -280,12 +312,14 @@ class Timeline:
             if self.last_expiry_date
             else None,
             "total_covered_days": self.total_covered_days,
-            # Two age metrics, deliberately both present and explicitly named.
-            # They answer different questions and are not interchangeable.
-            "continuous_coverage_days": self.longest_span_days,
+            # Three duration metrics, deliberately all present and explicitly
+            # named. They answer different questions and are not interchangeable.
+            # elapsed_coverage_days is the headline: what has actually happened.
+            "elapsed_coverage_days": self.elapsed_coverage_days(as_of),
+            "permitted_coverage_days": self.permitted_coverage_days(),
+            "future_dated_coverage_days": self.future_dated_coverage_days(as_of),
             "age_since_first_permit_days": self.age_since_first_permit_days(as_of),
             "coverage_shortfall_days": self.coverage_shortfall_days(as_of),
-            "longest_span_days": self.longest_span_days,
             "covered_on_as_of": self.covered_on(as_of),
             "days_since_last_expiry": self.days_since_last_expiry(as_of),
             "n_permits": self.n_permits,
