@@ -7,3 +7,5 @@ runs/
 frames-rain/
 data_cache/
 nyc_*.csv
+labels.jsonl
+label_sample.json

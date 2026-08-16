@@ -45,6 +45,15 @@ containing quotes/backticks.
 Keep Slack/colab messages short. Put long plans or findings in the final answer
 or ask `builder` to write a project file when a durable artifact is needed.
 
+## Web Research
+
+Research agents should use available web search/fetch tools when claims depend
+on current external facts: model/API pricing, public datasets, regulations,
+library behavior, or service limits. Cite source names/URLs in summaries.
+
+If web tools are unavailable, blocked, or rate-limited, say so explicitly and
+separate verified facts from assumptions.
+
 ## Local Commands
 
 Create/refresh the virtualenv:
