@@ -81,7 +81,13 @@ def run_screening(args: argparse.Namespace) -> Path:
                 downscaled_count += 1
             else:
                 submit_paths.append(path)
-        print(f"tier0: downscaled {downscaled_count} oversized frame(s)", flush=True)
+        # downscaled_count is the OUTCOME (frames actually rewritten), not
+        # triage.oversized, which is the intent (frames that qualify).
+        print(
+            f"tier0: {len(triage.oversized)} frame(s) qualify for downscaling, "
+            f"{downscaled_count} rewritten",
+            flush=True,
+        )
 
     # 2. The guardrail, before any request.
     ledger = SpendLedger.create(
@@ -108,11 +114,16 @@ def run_screening(args: argparse.Namespace) -> Path:
             rows.append(observation_row(request.frame_id, request.camera_name, detection))
 
     write_outputs(
-        run_dir, rows, triage, ledger, errors, run_id, as_of, detector, downscaled_count
+        run_dir, rows, triage, ledger, errors, run_id, as_of, detector,
+        downscaled_count, len(requests)
     )
+    # Submitted vs returned, kept apart: "screened N" read as N successfully
+    # screened, when N was only what went out.
+    returned = len(requests) - len(errors)
     print(
-        f"screened {len(requests)} frames, {len(rows)} observations, "
-        f"{len(errors)} errors, ${ledger.run_actual_usd:.4f} spent",
+        f"submitted {len(requests)} frames, {returned} returned a result, "
+        f"{len(errors)} errored; {len(rows)} observations, "
+        f"${ledger.run_actual_usd:.4f} spent",
         flush=True,
     )
     return run_dir
@@ -128,6 +139,7 @@ def write_outputs(
     as_of: date,
     detector: Detector,
     downscaled_count: int = 0,
+    submitted: int = 0,
 ) -> None:
     (run_dir / "observations.json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
     fields = ["frame_id", "camera_name", "label", "box_2d", "evidence", "camera_bearing"]
@@ -146,6 +158,8 @@ def write_outputs(
                 "detector": {"name": detector.name, "model": detector.model_id},
                 "tier0": {**triage.to_dict(), "frames_downscaled_for_submission": downscaled_count},
                 "frame_manifest": MANIFEST_NAME,
+                "frames_submitted": submitted,
+                "frames_returning_a_result": submitted - len(errors),
                 "observations": len(rows),
                 "label_counts": dict(Counter(row["label"] for row in rows)),
                 "frames_with_errors": len(errors),

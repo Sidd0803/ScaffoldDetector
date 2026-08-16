@@ -78,7 +78,7 @@ def test_pipeline_drops_undersized_and_undecodable_frames(corpus):
 def test_pipeline_downscales_the_oversized_frame_rather_than_dropping_it(corpus):
     run_dir = run(corpus)
     tier0 = meta(run_dir)["tier0"]
-    assert tier0["frames_oversized_downscaled"] == 1
+    assert tier0["frames_oversized_qualifying"] == 1
     assert tier0["frames_downscaled_for_submission"] == 1
     # It survived into the kept set...
     assert "huge.jpg" not in [

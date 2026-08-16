@@ -75,7 +75,10 @@ class FrameTriage:
             "dropped_frames": {
                 reason: sorted(names) for reason, names in sorted(self.dropped.items())
             },
-            "frames_oversized_downscaled": len(self.oversized),
+            # INTENT: frames that qualify for downscaling. The OUTCOME —
+            # frames actually rewritten — is frames_downscaled_for_submission,
+            # recorded by the pipeline that does the rewriting.
+            "frames_oversized_qualifying": len(self.oversized),
             "oversized_frames": sorted(self.oversized),
             "max_long_edge_px": MAX_LONG_EDGE_PX,
             "min_mean_luminance": MIN_MEAN_LUMINANCE,
