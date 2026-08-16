@@ -16,8 +16,9 @@ from typing import Any, Iterable, Mapping
 
 from .socrata import FispRecord
 from .timeline import (
+    DAYS_PER_YEAR,
     EXTENDED_DURATION_DAYS,
-    HIGH_RENEWAL_SEQUENCES,
+    HIGH_RENEWAL_COUNT,
     LONG_STANDING_DAYS,
     Timeline,
 )
@@ -26,9 +27,17 @@ EVIDENCE_RECORDS = "records"
 EVIDENCE_PIXELS = "pixels"
 EVIDENCE_BOTH = "both"
 
-# FISP statuses that describe a facade requiring remedial work.
-FISP_UNSAFE_STATUSES = frozenset({"UNSAFE", "SWARMP"})
+# FISP statuses. UNSAFE and SWARMP both describe a facade needing work, but they
+# are not the same severity: SWARMP is "Safe With A Repair And Maintenance
+# Programme", the routine and modal outcome, while UNSAFE is the exceptional one.
+FISP_UNSAFE_STATUS = "UNSAFE"
+FISP_SWARMP_STATUS = "SWARMP"
 FISP_SAFE_STATUS = "SAFE"
+FISP_CONDITION_STATUSES = frozenset({FISP_UNSAFE_STATUS, FISP_SWARMP_STATUS})
+
+# Why a building has no facade filing. FISP applies to buildings of six storeys
+# and above, so absence is usually scope, never a clean bill of health.
+FISP_NO_MATCH_REASON = "building_not_in_fisp_scope_or_no_filing"
 
 # Reasons a camera observation could not be tied to a permit record. An absent
 # match is a data gap, never an illegality signal (SPEC.md section 4).
@@ -58,17 +67,38 @@ class Finding:
 
 
 def _years(days: int) -> str:
-    return f"{days / 365.25:.1f} years"
+    """Render a span in years using the same year length as the thresholds.
+
+    Sharing ``DAYS_PER_YEAR`` matters: with 365.25 here and 365 in the
+    thresholds, a span sitting exactly on the five-year threshold printed
+    "5.0 years" while the threshold itself meant something slightly different.
+    """
+    return f"{days / DAYS_PER_YEAR:.1f} years"
+
+
+def rank_within_priority(timeline: Timeline) -> tuple[int, int, int]:
+    """Ordering key applied *within* a priority band.
+
+    Priority is a coarse band; without this a 3,467-day shed and a 366-day shed
+    read identically. Duration leads, because duration is the product.
+    """
+    return (
+        -timeline.longest_span_days,
+        -timeline.n_renewals,
+        -timeline.longest_gap_days,
+    )
 
 
 def classify_timeline(
     timeline: Timeline,
     as_of: date,
     fisp: FispRecord | None = None,
-    churn_permittees: Iterable[str] = (),
 ) -> list[Finding]:
     """Records-only categories. The two pixel-bearing categories are emitted by
-    the Phase 3 camera pass, not here."""
+    the Phase 3 camera pass, not here.
+
+    Operator churn is deliberately not a finding — see ``ALL_CATEGORIES``.
+    """
     findings: list[Finding] = []
     duration = timeline.longest_span_days
     is_long_standing = duration >= LONG_STANDING_DAYS
@@ -105,20 +135,26 @@ def classify_timeline(
             )
         )
 
-    if timeline.n_sequences >= HIGH_RENEWAL_SEQUENCES:
+    # Triggered on the renewal row count, which is scoped to the building. The
+    # old sequence-number trigger was scoped to a job filing and both missed
+    # buildings with many short jobs and produced sentences where the renewal
+    # count exceeded the sequence count.
+    if timeline.n_renewals >= HIGH_RENEWAL_COUNT:
         findings.append(
             Finding(
                 category="high_renewal_count",
                 evidence_class=EVIDENCE_RECORDS,
                 priority="medium",
                 explanation=(
-                    f"{timeline.n_sequences} permit sequences are on file for this "
-                    f"building and work type, including {timeline.n_renewals} renewals."
+                    f"{timeline.n_renewals} renewal permits are on file for this building "
+                    f"and work type, across {timeline.n_permits} permits in "
+                    f"{timeline.n_job_filings} job filing(s)."
                 ),
                 details={
-                    "n_sequences": timeline.n_sequences,
                     "n_renewals": timeline.n_renewals,
                     "n_permits": timeline.n_permits,
+                    "n_job_filings": timeline.n_job_filings,
+                    "total_sequence_depth": timeline.total_sequence_depth,
                 },
             )
         )
@@ -165,7 +201,11 @@ def classify_timeline(
             )
         )
 
-    if fisp is not None and fisp.current_status in FISP_UNSAFE_STATUSES:
+    # UNSAFE and SWARMP are not the same signal and must not share a priority.
+    # SWARMP - "Safe With A Repair And Maintenance Program" - is the routine,
+    # modal FISP outcome, and treating it as high made 97.5% of the high queue a
+    # facade filing status in a product whose headline is duration.
+    if fisp is not None and fisp.current_status == FISP_UNSAFE_STATUS:
         findings.append(
             Finding(
                 category="unsafe_condition_on_file",
@@ -173,7 +213,25 @@ def classify_timeline(
                 priority="high",
                 explanation=(
                     f"The most recent facade compliance filing on file reports status "
-                    f"{fisp.current_status} for cycle {fisp.cycle or 'unknown'}."
+                    f"UNSAFE for cycle {fisp.cycle or 'unknown'}."
+                ),
+                details={
+                    "current_status": fisp.current_status,
+                    "cycle": fisp.cycle,
+                    "filing_date": fisp.filing_date.isoformat() if fisp.filing_date else None,
+                },
+            )
+        )
+    elif fisp is not None and fisp.current_status == FISP_SWARMP_STATUS:
+        findings.append(
+            Finding(
+                category="facade_condition_on_file",
+                evidence_class=EVIDENCE_RECORDS,
+                priority="medium",
+                explanation=(
+                    f"The most recent facade compliance filing on file reports status "
+                    f"SWARMP - safe with a repair and maintenance programme - for cycle "
+                    f"{fisp.cycle or 'unknown'}. This is a routine filing outcome on its own."
                 ),
                 details={
                     "current_status": fisp.current_status,
@@ -183,53 +241,82 @@ def classify_timeline(
             )
         )
 
-    if is_long_standing and (fisp is None or fisp.current_status == FISP_SAFE_STATUS):
-        on_file = (
-            f"the most recent facade filing on file reports {FISP_SAFE_STATUS}"
-            if fisp is not None
-            else "no facade compliance filing was matched for this building"
+    # The intersection is the interesting thing, and it was previously buried
+    # among thousands of peers at identical priority: a shed that has stood for
+    # years AND a facade condition on file is a different question from either
+    # fact alone. 154 sites on the 2026-08-16 snapshot.
+    if is_long_standing and fisp is not None and fisp.current_status in FISP_CONDITION_STATUSES:
+        findings.append(
+            Finding(
+                category="long_standing_with_facade_condition",
+                evidence_class=EVIDENCE_RECORDS,
+                priority="high",
+                explanation=(
+                    f"Coverage has been continuous for {_years(duration)} and the most "
+                    f"recent facade filing on file reports {fisp.current_status}. The "
+                    f"duration and the facade condition are both on file for this building."
+                ),
+                details={
+                    "longest_span_days": duration,
+                    "current_status": fisp.current_status,
+                    "cycle": fisp.cycle,
+                },
+            )
         )
+
+    # An unmatched FISP record is a data gap, not a SAFE reading. FISP covers
+    # buildings of 6+ storeys, so absence usually means the building is out of
+    # scope for the programme. Treating absence as evidence is the reasoning
+    # error SPEC.md section 4 forbids for the camera categories; it is forbidden
+    # here for the same reason.
+    if is_long_standing and fisp is not None and fisp.current_status == FISP_SAFE_STATUS:
         findings.append(
             Finding(
                 category="no_active_facade_work",
                 evidence_class=EVIDENCE_RECORDS,
                 priority="medium",
                 explanation=(
-                    f"Coverage has been continuous for {_years(duration)} and {on_file}. "
-                    f"No open facade remediation is on file to account for the duration."
+                    f"Coverage has been continuous for {_years(duration)} and the most "
+                    f"recent facade filing on file reports SAFE. No open facade remediation "
+                    f"is on file to account for the duration."
                 ),
                 details={
                     "longest_span_days": duration,
-                    "fisp_status": fisp.current_status if fisp else None,
-                    "fisp_matched": fisp is not None,
+                    "fisp_status": fisp.current_status,
+                    "fisp_matched": True,
                 },
             )
         )
-
-    # Attached only to buildings that are themselves long-standing. The
-    # permittee's citywide portfolio is context for this case, not a case of its
-    # own, and tagging every building they touch would drown the queue.
-    permittee = _dominant_permittee(timeline)
-    if is_long_standing and permittee and permittee in set(churn_permittees):
+    elif is_long_standing and fisp is None:
         findings.append(
             Finding(
-                category="permit_churn_by_operator",
+                category="facade_status_not_on_file",
                 evidence_class=EVIDENCE_RECORDS,
                 priority="low",
                 explanation=(
-                    f"The permittee on file, {permittee}, holds long-standing coverage "
-                    f"across multiple buildings in this snapshot."
+                    f"Coverage has been continuous for {_years(duration)}, and no facade "
+                    f"compliance filing was matched for this building. This is a gap in the "
+                    f"available records - FISP covers buildings of six storeys and above - "
+                    f"and says nothing about the facade's condition."
                 ),
-                details={"permittee_business_name": permittee},
+                details={
+                    "longest_span_days": duration,
+                    "fisp_matched": False,
+                    "match_failure_reason": FISP_NO_MATCH_REASON,
+                },
             )
         )
 
     return findings
 
 
-def _dominant_permittee(timeline: Timeline) -> str:
+def dominant_permittee(timeline: Timeline) -> str:
     """The permittee named on the most rows, which survives a mid-chain change
-    of contractor better than reading only the latest row."""
+    of contractor better than reading only the latest row.
+
+    Public because the churn signal is a site attribute rather than a finding,
+    so the report layer needs it.
+    """
     counts: dict[str, int] = {}
     for record in timeline.records:
         name = record.permittee_business_name.strip()
@@ -249,7 +336,7 @@ def churn_permittees(
     for timeline in timelines:
         if timeline.longest_span_days < LONG_STANDING_DAYS:
             continue
-        permittee = _dominant_permittee(timeline)
+        permittee = dominant_permittee(timeline)
         if permittee:
             buildings.setdefault(permittee, set()).add(timeline.building_key)
     return {
@@ -318,15 +405,22 @@ def structure_observed_coverage_unknown(
     )
 
 
+# permit_churn_by_operator is deliberately absent: it is a SITE ATTRIBUTE, not a
+# finding. As a finding it could only fire on long-standing buildings, which
+# always co-emit a high-priority finding, so its "low" priority was unreachable
+# through the min() that sets site priority — the queue had zero low-priority
+# sites by construction rather than because the data said so.
 ALL_CATEGORIES: Mapping[str, str] = {
     "long_standing_shed": EVIDENCE_RECORDS,
     "extended_duration_shed": EVIDENCE_RECORDS,
     "high_renewal_count": EVIDENCE_RECORDS,
     "coverage_gap_observed": EVIDENCE_RECORDS,
     "no_active_facade_work": EVIDENCE_RECORDS,
+    "facade_status_not_on_file": EVIDENCE_RECORDS,
     "unsafe_condition_on_file": EVIDENCE_RECORDS,
+    "facade_condition_on_file": EVIDENCE_RECORDS,
+    "long_standing_with_facade_condition": EVIDENCE_RECORDS,
     "signed_off_permit_unexpired": EVIDENCE_RECORDS,
-    "permit_churn_by_operator": EVIDENCE_RECORDS,
     "structure_visible_after_last_permit_expiry": EVIDENCE_BOTH,
     "structure_observed_coverage_unknown": EVIDENCE_BOTH,
 }

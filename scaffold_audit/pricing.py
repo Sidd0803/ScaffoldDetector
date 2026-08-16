@@ -20,7 +20,7 @@ flag.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Iterable
 
 RATES_AS_OF = "2026-06-24"
 
@@ -93,3 +93,35 @@ def cost_usd(
         input_tokens * rate.input_per_mtok + output_tokens * rate.output_per_mtok
     ) / 1_000_000
     return dollars * (BATCH_DISCOUNT if batch else 1.0)
+
+
+# Anthropic bills an image at roughly (width x height) / 750 tokens. A 352x240
+# DOT frame is 84,480 / 750 = 113 tokens.
+IMAGE_TOKEN_DIVISOR = 750
+
+
+def image_tokens(width: int, height: int) -> int:
+    return round((width * height) / IMAGE_TOKEN_DIVISOR)
+
+
+def compare_models(
+    input_tokens: int,
+    output_tokens: int,
+    requests: int = 1,
+    batch: bool = True,
+    model_ids: Iterable[str] | None = None,
+) -> dict[str, float]:
+    """Fan one token count out to every model's dollar figure.
+
+    Costing each model from its own separately-derived token estimate lets the
+    figures drift out of the ratio the rate card fixes — Haiku 4.5 and Opus 5 are
+    exactly 5x on both input and output, so any correct pair must sit at 5:1.
+    A mismatch means the two came from different token assumptions, and since
+    this is the same arithmetic the ledger's preflight uses, that inconsistency
+    would propagate into the spend guardrail. One count in, every model out.
+    """
+    models = list(model_ids) if model_ids is not None else sorted(RATES)
+    return {
+        model: requests * cost_usd(model, input_tokens, output_tokens, batch=batch)
+        for model in models
+    }

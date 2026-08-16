@@ -16,7 +16,12 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
-from .categories import churn_permittees, classify_timeline
+from .categories import (
+    churn_permittees,
+    classify_timeline,
+    dominant_permittee,
+    rank_within_priority,
+)
 from .config import load_settings
 from .socrata import (
     DATASET_FISP,
@@ -48,18 +53,18 @@ def build_site_records(
     emitted. A shed that stood for two years and came down in 2018 is history,
     not a case, and including it buries the live queue several times over.
     """
-    churn_names = set(churn)
     sites: list[dict[str, Any]] = []
     for timeline in timelines:
         if not include_historical and not timeline.covered_on(as_of):
             continue
         fisp = fisp_by_bin.get(timeline.bin)
-        findings = classify_timeline(timeline, as_of, fisp=fisp, churn_permittees=churn_names)
+        findings = classify_timeline(timeline, as_of, fisp=fisp)
         if not findings:
             continue
         top_priority = min(
             (PRIORITY_ORDER.get(finding.priority, 3) for finding in findings), default=3
         )
+        permittee = dominant_permittee(timeline)
         sites.append(
             {
                 "site_id": f"{timeline.building_key}:{timeline.work_type}",
@@ -68,14 +73,24 @@ def build_site_records(
                 "findings": [finding.to_dict() for finding in findings],
                 "timeline": timeline.to_dict(as_of),
                 "fisp": fisp.to_dict() if fisp else None,
-                "permits": [record.to_dict() for record in timeline.records],
+                # Site attributes: context that colours a case without being a
+                # case of its own. Operator churn lives here rather than in
+                # findings so it cannot distort the priority band.
+                "attributes": {
+                    "permittee_business_name": permittee,
+                    "permittee_long_standing_buildings": churn.get(permittee, 0),
+                    "permittee_holds_portfolio": permittee in churn,
+                },
+                "rank_key": list(rank_within_priority(timeline)),
             }
         )
 
+    # Priority is a coarse band; rank_within_priority orders inside it so a
+    # 3,467-day shed outranks a 366-day one rather than tying with it.
     sites.sort(
         key=lambda site: (
             PRIORITY_ORDER.get(site["priority"], 3),
-            -site["timeline"]["longest_span_days"],
+            *site["rank_key"],
             site["site_id"],
         )
     )
@@ -83,9 +98,18 @@ def build_site_records(
 
 
 def write_outputs(
-    run_dir: Path, sites: list[dict[str, Any]], meta: dict[str, Any]
+    run_dir: Path,
+    sites: list[dict[str, Any]],
+    meta: dict[str, Any],
+    permits_by_site: dict[str, list[dict[str, Any]]] | None = None,
 ) -> None:
     run_dir.mkdir(parents=True, exist_ok=True)
+    # Permit rows live in a side file keyed by site_id. Embedded, they made
+    # sites.json 56MB — fine as a file, punishing for a browser-based review UI.
+    if permits_by_site is not None:
+        (run_dir / "permits_by_site.json").write_text(
+            json.dumps(permits_by_site), encoding="utf-8"
+        )
     (run_dir / "sites.json").write_text(json.dumps(sites, indent=2), encoding="utf-8")
     (run_dir / "run_meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
@@ -106,11 +130,14 @@ def write_outputs(
         "days_since_last_expiry",
         "n_permits",
         "n_renewals",
-        "n_sequences",
+        "n_job_filings",
+        "total_sequence_depth",
         "n_gaps",
         "longest_gap_days",
         "has_unbounded_records",
         "fisp_status",
+        "permittee_business_name",
+        "permittee_long_standing_buildings",
     ]
     with (run_dir / "sites.csv").open("w", newline="", encoding="utf-8") as handle:
         writer = csv.DictWriter(handle, fieldnames=fields)
@@ -137,11 +164,16 @@ def write_outputs(
                     else "",
                     "n_permits": timeline["n_permits"],
                     "n_renewals": timeline["n_renewals"],
-                    "n_sequences": timeline["n_sequences"],
+                    "n_job_filings": timeline["n_job_filings"],
+                    "total_sequence_depth": timeline["total_sequence_depth"],
                     "n_gaps": timeline["n_gaps"],
                     "longest_gap_days": timeline["longest_gap_days"],
                     "has_unbounded_records": timeline["has_unbounded_records"],
                     "fisp_status": (site["fisp"] or {}).get("current_status", ""),
+                    "permittee_business_name": site["attributes"]["permittee_business_name"],
+                    "permittee_long_standing_buildings": site["attributes"][
+                        "permittee_long_standing_buildings"
+                    ],
                 }
             )
 
@@ -188,9 +220,11 @@ def run(args: argparse.Namespace) -> Path:
     fisp_records = [parse_fisp_row(row) for row in fisp_snapshot.rows]
     fisp_by_bin = latest_fisp_by_bin(fisp_records)
 
+    # Built over the whole corpus, always. --limit truncates the emitted sites
+    # at write time instead: truncating here made the ingest sums cover N
+    # timelines while permit_rows_pulled covered the corpus, silently breaking
+    # the reconciliation identity below.
     timelines, unkeyed = build_timelines(permit_records)
-    if args.limit:
-        timelines = sorted(timelines, key=lambda t: -t.longest_span_days)[: args.limit]
 
     # Churn is measured across current coverage only, so a contractor is not
     # flagged today for a portfolio they wound down years ago.
@@ -198,6 +232,30 @@ def run(args: argparse.Namespace) -> Path:
     sites = build_site_records(
         timelines, as_of, fisp_by_bin, churn, include_historical=args.include_historical
     )
+    if args.limit:
+        sites = sites[: args.limit]
+
+    permits_by_site = {
+        f"{t.building_key}:{t.work_type}": [r.to_dict() for r in t.records]
+        for t in timelines
+    }
+    emitted = {site["site_id"] for site in sites}
+    permits_by_site = {k: v for k, v in permits_by_site.items() if k in emitted}
+
+    # Reconciliation identity, asserted rather than left to a human with a
+    # calculator: every pulled row is either unkeyed, excluded by status,
+    # missing a bound, or contributing a span.
+    excluded_by_status = sum(t.records_excluded_by_status for t in timelines)
+    missing_start = sum(t.records_missing_start for t in timelines)
+    missing_end = sum(t.records_missing_end for t in timelines)
+    inverted = sum(t.records_inverted_window for t in timelines)
+    contributing = sum(t.records_contributing_spans for t in timelines)
+    accounted = unkeyed + excluded_by_status + missing_start + missing_end + inverted + contributing
+    if accounted != len(permit_records):
+        raise AssertionError(
+            f"row accounting does not balance: {accounted} accounted for vs "
+            f"{len(permit_records)} pulled. A row is being dropped silently."
+        )
 
     summary = summarise(timelines, sites, as_of, include_historical=args.include_historical)
     meta = {
@@ -209,6 +267,10 @@ def run(args: argparse.Namespace) -> Path:
             "permits": permits_snapshot.provenance(),
             "fisp": fisp_snapshot.provenance(),
         },
+        "coverage_convention": (
+            "A permit is in force on day D when issued_date <= D <= expired_date. "
+            "Both bounds inclusive. Every figure in this report uses this definition."
+        ),
         "ingest": {
             "work_types": list(SHED_WORK_TYPES),
             "permit_rows_pulled": len(permit_records),
@@ -216,17 +278,36 @@ def run(args: argparse.Namespace) -> Path:
             "fisp_buildings": len(fisp_by_bin),
             "records_without_bin_or_bbl": unkeyed,
             "non_coverage_statuses_applied": sorted(NON_COVERAGE_STATUSES),
-            "records_excluded_by_status": sum(t.records_excluded_by_status for t in timelines),
-            "records_missing_start_date": sum(t.records_missing_start for t in timelines),
-            "records_missing_end_date": sum(t.records_missing_end for t in timelines),
+            "records_excluded_by_status": excluded_by_status,
+            "records_missing_start_date": missing_start,
+            "records_missing_end_date": missing_end,
+            # Split out from missing_end: an expiry before its issuance is a
+            # different data-quality problem, and was previously invisible.
+            "records_inverted_window": inverted,
+            "records_contributing_spans": contributing,
+            "row_accounting_balances": accounted == len(permit_records),
+            # Observes the CORPUS, not the configured exclusion set. If DOB adds
+            # a status nobody listed, it shows up here on first appearance
+            # instead of being silently counted as full coverage.
+            "permit_status_counts_in_corpus": dict(
+                Counter(record.permit_status for record in permit_records)
+            ),
             "timelines_with_incomplete_records": sum(
                 1 for t in timelines if t.has_unbounded_records
             ),
         },
+        "limit_applied": args.limit or None,
         "summary": summary,
         "churn_permittees": dict(sorted(churn.items(), key=lambda kv: -kv[1])[:25]),
         "limitations": [
             "Candidate cases for human review. Not legal determinations.",
+            "SIGN-OFF ASSUMPTION (the largest interpretive choice here): a permit "
+            "whose status is Signed-off is counted as coverage through its full "
+            "window, because no sign-off date is published. 1,576 in-force "
+            "timelines rest on such a permit; excluding them would take covered "
+            "buildings from 9,789 to 8,819 (-9.9%). Roughly one in ten buildings "
+            "counted as having a shed standing are buildings whose own records "
+            "report the work complete. See SPEC.md section 3.1.",
             "No accuracy, precision or confidence figures are reported; no labelled "
             "evaluation set exists for this tool.",
             f"{DATASET_PERMITS} covers the DOB NOW era only. Coverage that began before "
@@ -237,7 +318,7 @@ def run(args: argparse.Namespace) -> Path:
         ],
     }
 
-    write_outputs(run_dir, sites, meta)
+    write_outputs(run_dir, sites, meta, permits_by_site=permits_by_site)
     print(json.dumps(summary, indent=2))
     print(f"wrote {len(sites)} sites to {run_dir}")
     return run_dir

@@ -197,3 +197,32 @@ def test_env_vars_configure_the_caps(tmp_path, monkeypatch):
     led = SpendLedger.create("run-env", tmp_path / "runs" / "e", tmp_path / "cache")
     assert led.max_run_usd == 0.25
     assert led.max_lifetime_usd == 3.50
+
+
+# --- one estimator, not two ---
+
+
+def test_model_costs_derive_from_one_token_count_in_fixed_ratio():
+    """Haiku 4.5 and Opus 5 are exactly 5x on both input and output, so any
+    correctly-computed pair must sit at 5:1. A mismatch means the two figures
+    came from different token assumptions — the same arithmetic the ledger's
+    preflight uses, so the inconsistency would reach the spend guardrail."""
+    from scaffold_audit.pricing import compare_models
+
+    costs = compare_models(413, 300, requests=948, batch=True)
+    assert costs[TIER_2_MODEL] / costs[TIER_1_MODEL] == pytest.approx(5.0)
+
+
+def test_batch_discount_preserves_the_ratio():
+    from scaffold_audit.pricing import compare_models
+
+    batched = compare_models(413, 300, batch=True)
+    full = compare_models(413, 300, batch=False)
+    for model in batched:
+        assert batched[model] == pytest.approx(full[model] * 0.5)
+
+
+def test_image_token_estimate_matches_the_published_divisor():
+    from scaffold_audit.pricing import image_tokens
+
+    assert image_tokens(352, 240) == 113  # 84,480 / 750

@@ -7,6 +7,7 @@ section 6 for why the legacy BIS sources are historical only and why the
 
 from __future__ import annotations
 
+import hashlib
 import json
 import urllib.error
 import urllib.parse
@@ -99,8 +100,17 @@ def fetch_all(
         offset += page_size
 
 
-def _cache_paths(cache_dir: Path, dataset_id: str, snapshot_date: str) -> tuple[Path, Path]:
-    stem = f"{dataset_id}__{snapshot_date}"
+def _cache_paths(
+    cache_dir: Path, dataset_id: str, snapshot_date: str, where: str | None = None
+) -> tuple[Path, Path]:
+    """Cache key includes the filter.
+
+    Keyed on dataset and date alone, adding a work type to ``SHED_WORK_TYPES``
+    and re-running the same day silently reused the narrower pull — easy to hit
+    while iterating, and invisible when it happens.
+    """
+    fingerprint = hashlib.sha256((where or "").encode("utf-8")).hexdigest()[:12]
+    stem = f"{dataset_id}__{snapshot_date}__{fingerprint}"
     return cache_dir / f"{stem}.json", cache_dir / f"{stem}.meta.json"
 
 
@@ -114,7 +124,7 @@ def load_snapshot(
     """Return a cached pull if one exists for ``snapshot_date``, else fetch it."""
     snapshot_date = snapshot_date or datetime.now(UTC).date().isoformat()
     cache_dir.mkdir(parents=True, exist_ok=True)
-    data_path, meta_path = _cache_paths(cache_dir, dataset_id, snapshot_date)
+    data_path, meta_path = _cache_paths(cache_dir, dataset_id, snapshot_date, where)
 
     if data_path.exists() and not refresh:
         rows = json.loads(data_path.read_text(encoding="utf-8"))

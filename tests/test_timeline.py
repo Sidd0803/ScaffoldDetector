@@ -162,12 +162,24 @@ def test_renewal_counting():
     timeline = build_timeline("1000001", "Sidewalk Shed", records)
     assert timeline.n_permits == 3
     assert timeline.n_renewals == 2
-    assert timeline.n_sequences == 3
+    assert timeline.records_contributing_spans == 3
 
 
-def test_n_sequences_falls_back_to_row_count_when_unpopulated():
+def test_sequence_depth_sums_across_job_filings():
+    # sequence_number is scoped to a job filing; max() over the building took
+    # the deepest single job and ignored every other one.
+    from dataclasses import replace
+
+    a = replace(permit("2020-01-01", "2020-06-01", sequence=3), job_filing_number="J1")
+    b = replace(permit("2021-01-01", "2021-06-01", sequence=2), job_filing_number="J2")
+    timeline = build_timeline("1000001", "Sidewalk Shed", [a, b])
+    assert timeline.total_sequence_depth == 5
+    assert timeline.n_job_filings == 2
+
+
+def test_sequence_depth_counts_unpopulated_rows_individually():
     records = [permit("2020-01-01", "2020-12-31", sequence=None) for _ in range(3)]
-    assert build_timeline("1000001", "Sidewalk Shed", records).n_sequences == 3
+    assert build_timeline("1000001", "Sidewalk Shed", records).total_sequence_depth == 3
 
 
 def test_non_coverage_status_is_excluded_and_counted():
@@ -215,9 +227,12 @@ def test_missing_dates_are_counted_not_dropped_silently():
     assert timeline.has_unbounded_records is True
 
 
-def test_inverted_permit_window_is_counted_not_raised():
+def test_inverted_permit_window_is_counted_separately_from_a_null():
+    # A null expiry is an absent value; an inverted window is a present but
+    # contradictory one. Merging them hid 57 rows of a different bug class.
     timeline = build_timeline("1000001", "Sidewalk Shed", [permit("2021-01-01", "2020-01-01")])
-    assert timeline.records_missing_end == 1
+    assert timeline.records_inverted_window == 1
+    assert timeline.records_missing_end == 0
     assert timeline.spans == []
     assert timeline.has_unbounded_records is True
 

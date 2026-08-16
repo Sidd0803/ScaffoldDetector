@@ -20,9 +20,13 @@ from .socrata import NON_COVERAGE_STATUSES, PermitRecord
 
 ONE_DAY = timedelta(days=1)
 
-LONG_STANDING_DAYS = 1825  # 5 years
-EXTENDED_DURATION_DAYS = 365  # 1 year
-HIGH_RENEWAL_SEQUENCES = 4
+# One constant, so a threshold and its rendering can never disagree about how
+# long a year is.
+DAYS_PER_YEAR = 365
+
+LONG_STANDING_DAYS = 5 * DAYS_PER_YEAR
+EXTENDED_DURATION_DAYS = 1 * DAYS_PER_YEAR
+HIGH_RENEWAL_COUNT = 4
 
 
 @dataclass(frozen=True)
@@ -88,7 +92,12 @@ class Timeline:
     # Records that could not contribute a span, counted rather than dropped.
     records_missing_start: int = 0
     records_missing_end: int = 0
+    # An expiry earlier than its issuance. Kept apart from missing_end because
+    # it is a different data-quality problem: a null is an absent value, an
+    # inverted window is a present but contradictory one.
+    records_inverted_window: int = 0
     records_excluded_by_status: int = 0
+    records_contributing_spans: int = 0
 
     @property
     def has_unbounded_records(self) -> bool:
@@ -98,7 +107,11 @@ class Timeline:
         missing row rather than a real lapse in coverage, so this flag suppresses
         the gap category downstream (SPEC.md section 5: never over-claim).
         """
-        return bool(self.records_missing_start or self.records_missing_end)
+        return bool(
+            self.records_missing_start
+            or self.records_missing_end
+            or self.records_inverted_window
+        )
 
     # --- identity ---
 
@@ -158,11 +171,31 @@ class Timeline:
         return sum(1 for record in self.records if record.is_renewal)
 
     @property
-    def n_sequences(self) -> int:
-        """Highest permit sequence reached, falling back to the row count when
-        the dataset leaves ``sequence_number`` unpopulated."""
-        sequences = [r.sequence_number for r in self.records if r.sequence_number is not None]
-        return max(sequences) if sequences else self.n_permits
+    def n_job_filings(self) -> int:
+        """Distinct DOB job filings covering this building and work type."""
+        return len({r.job_filing_number for r in self.records if r.job_filing_number})
+
+    @property
+    def total_sequence_depth(self) -> int:
+        """Summed permit-chain depth across every job filing at this building.
+
+        ``sequence_number`` is scoped to a *job filing*, not to a building, so
+        the old ``max()`` over the whole group measured the deepest single job
+        and ignored the rest. On real data that both under- and over-reported:
+        a building with 22 permits across many short jobs scored 3, while
+        buildings rendered "7 permit sequences ... including 11 renewals" — a
+        self-contradictory sentence, because the renewal count spanned jobs and
+        the sequence count did not.
+        """
+        deepest: dict[str, int] = {}
+        loose = 0
+        for record in self.records:
+            if record.sequence_number is None:
+                loose += 1
+                continue
+            job = record.job_filing_number or f"__unkeyed__{id(record)}"
+            deepest[job] = max(deepest.get(job, 0), record.sequence_number)
+        return sum(deepest.values()) + loose
 
     @property
     def n_gaps(self) -> int:
@@ -226,13 +259,16 @@ class Timeline:
             "days_since_last_expiry": self.days_since_last_expiry(as_of),
             "n_permits": self.n_permits,
             "n_renewals": self.n_renewals,
-            "n_sequences": self.n_sequences,
+            "n_job_filings": self.n_job_filings,
+            "total_sequence_depth": self.total_sequence_depth,
             "n_gaps": self.n_gaps,
             "longest_gap_days": self.longest_gap_days,
             "has_unbounded_records": self.has_unbounded_records,
             "records_missing_start": self.records_missing_start,
             "records_missing_end": self.records_missing_end,
+            "records_inverted_window": self.records_inverted_window,
             "records_excluded_by_status": self.records_excluded_by_status,
+            "records_contributing_spans": self.records_contributing_spans,
             "spans": [span.to_dict() for span in self.spans],
             "gaps": [gap.to_dict() for gap in self.gaps],
         }
@@ -259,9 +295,10 @@ def build_timeline(
             continue
         if record.expired_date < record.issued_date:
             # Inverted window; cannot be interpreted, so counted not guessed.
-            timeline.records_missing_end += 1
+            timeline.records_inverted_window += 1
             continue
         raw_spans.append(Span(record.issued_date, record.expired_date))
+        timeline.records_contributing_spans += 1
 
     timeline.spans = merge_spans(raw_spans)
     timeline.gaps = gaps_between(timeline.spans)

@@ -69,20 +69,39 @@ def test_duration_categories_are_mutually_exclusive():
     assert "extended_duration_shed" not in found
 
 
-def test_high_renewal_count_fires_at_four_sequences():
+RENEWAL = "Renewal Permit Without Changes"
+
+
+def test_high_renewal_count_fires_at_four_renewals():
     records = [
-        permit(f"202{i}-01-01", f"202{i}-06-01", sequence=i + 1, permit_id=f"P{i}")
+        permit(f"202{i}-01-01", f"202{i}-06-01", filing_reason=RENEWAL, permit_id=f"P{i}")
         for i in range(4)
     ]
     assert "high_renewal_count" in categories_for(records)
 
 
-def test_three_sequences_does_not_fire_high_renewal_count():
+def test_three_renewals_does_not_fire_high_renewal_count():
     records = [
-        permit(f"202{i}-01-01", f"202{i}-06-01", sequence=i + 1, permit_id=f"P{i}")
+        permit(f"202{i}-01-01", f"202{i}-06-01", filing_reason=RENEWAL, permit_id=f"P{i}")
         for i in range(3)
     ]
     assert "high_renewal_count" not in categories_for(records)
+
+
+def test_many_permits_across_job_filings_still_fire():
+    # Previously invisible: 714 covered sites with 6+ permits never fired,
+    # because sequence numbers restart per job filing.
+    from dataclasses import replace
+
+    records = [
+        replace(
+            permit(f"20{10+i}-01-01", f"20{10+i}-06-01", sequence=1, permit_id=f"P{i}"),
+            filing_reason=RENEWAL,
+            job_filing_number=f"J{i}",
+        )
+        for i in range(6)
+    ]
+    assert "high_renewal_count" in categories_for(records)
 
 
 def test_coverage_gap_observed():
@@ -100,10 +119,40 @@ def test_coverage_gap_suppressed_when_records_are_incomplete():
     assert "coverage_gap_observed" not in categories_for(records)
 
 
-def test_unsafe_condition_on_file_for_unsafe_and_swarmp():
+def test_unsafe_is_high_and_swarmp_is_a_separate_medium_category():
+    # SWARMP is the routine, modal FISP outcome. Sharing a priority with UNSAFE
+    # made 97.5% of the high queue a facade status field.
     records = [permit("2024-01-01", "2024-06-01")]
-    assert "unsafe_condition_on_file" in categories_for(records, fisp=fisp("UNSAFE"))
-    assert "unsafe_condition_on_file" in categories_for(records, fisp=fisp("SWARMP"))
+    unsafe = classify_timeline(
+        build_timeline("1000001", "Sidewalk Shed", records), AS_OF, fisp=fisp("UNSAFE")
+    )
+    swarmp = classify_timeline(
+        build_timeline("1000001", "Sidewalk Shed", records), AS_OF, fisp=fisp("SWARMP")
+    )
+    unsafe_finding = next(f for f in unsafe if f.category == "unsafe_condition_on_file")
+    swarmp_finding = next(f for f in swarmp if f.category == "facade_condition_on_file")
+    assert unsafe_finding.priority == "high"
+    assert swarmp_finding.priority == "medium"
+    assert "unsafe_condition_on_file" not in {f.category for f in swarmp}
+
+
+def test_long_standing_with_facade_condition_is_its_own_top_category():
+    # The intersection was previously buried among thousands of peers.
+    for status in ("UNSAFE", "SWARMP"):
+        found = classify_timeline(
+            build_timeline("1000001", "Sidewalk Shed", [permit("2015-01-01", "2026-01-01")]),
+            AS_OF,
+            fisp=fisp(status),
+        )
+        intersection = next(
+            f for f in found if f.category == "long_standing_with_facade_condition"
+        )
+        assert intersection.priority == "high"
+
+
+def test_short_shed_with_facade_condition_is_not_the_intersection():
+    found = categories_for([permit("2026-01-01", "2026-06-01")], fisp=fisp("SWARMP"))
+    assert "long_standing_with_facade_condition" not in found
 
 
 def test_safe_facade_status_does_not_fire_unsafe_category():
@@ -124,9 +173,21 @@ def test_no_active_facade_work_does_not_fire_when_facade_is_unsafe():
     assert "unsafe_condition_on_file" in found
 
 
-def test_no_active_facade_work_fires_when_no_facade_filing_matched():
-    found = categories_for([permit("2015-01-01", "2026-01-01")], fisp=None)
-    assert "no_active_facade_work" in found
+def test_unmatched_facade_filing_is_a_data_gap_not_a_safe_reading():
+    # FISP covers buildings of 6+ storeys, so absence is scope, not a clean
+    # bill of health. Treating it as SAFE is the reasoning error SPEC.md
+    # section 4 forbids for the camera categories.
+    found = classify_timeline(
+        build_timeline("1000001", "Sidewalk Shed", [permit("2015-01-01", "2026-01-01")]),
+        AS_OF,
+        fisp=None,
+    )
+    categories = {f.category for f in found}
+    assert "no_active_facade_work" not in categories
+    gap = next(f for f in found if f.category == "facade_status_not_on_file")
+    assert gap.priority == "low"
+    assert gap.details["match_failure_reason"]
+    assert gap.details["fisp_matched"] is False
 
 
 def test_signed_off_permit_unexpired():
@@ -134,12 +195,25 @@ def test_signed_off_permit_unexpired():
     assert "signed_off_permit_unexpired" in categories_for(records)
 
 
-def test_permit_churn_by_operator_requires_the_aggregate():
+def test_churn_is_not_a_finding():
+    # As a finding it could only fire on long-standing buildings, which always
+    # co-emit a high finding, so its "low" priority was unreachable through the
+    # min() that sets site priority. It is a site attribute instead.
     records = [permit("2015-01-01", "2026-01-01", permittee="ACME SCAFFOLD LLC")]
     assert "permit_churn_by_operator" not in categories_for(records)
-    assert "permit_churn_by_operator" in categories_for(
-        records, churn_permittees={"ACME SCAFFOLD LLC"}
+    assert "permit_churn_by_operator" not in ALL_CATEGORIES
+
+
+def test_low_priority_is_reachable():
+    # Regression guard: the queue previously had zero low-priority sites by
+    # construction rather than because the data said so.
+    low = [c for c, _ in ALL_CATEGORIES.items()]
+    found = classify_timeline(
+        build_timeline("1000001", "Sidewalk Shed", [permit("2015-01-01", "2026-01-01")]),
+        AS_OF,
+        fisp=None,
     )
+    assert any(f.priority == "low" for f in found), low
 
 
 def test_churn_permittees_counts_distinct_long_standing_buildings():
@@ -202,9 +276,7 @@ def _all_findings() -> list[Finding]:
         permit("2020-06-01", "2026-12-01", sequence=5, permit_id="b", status="Signed-off"),
     ]
     timeline = build_timeline("1000001", "Sidewalk Shed", records)
-    findings = classify_timeline(
-        timeline, AS_OF, fisp=fisp("UNSAFE"), churn_permittees={"ACME SCAFFOLD LLC"}
-    )
+    findings = classify_timeline(timeline, AS_OF, fisp=fisp("UNSAFE"))
     findings.append(structure_visible_after_last_permit_expiry(timeline, AS_OF, "cam1", "3/3"))
     findings.append(structure_observed_coverage_unknown("cam1", AS_OF, "no_geocode", "2/3"))
     return findings
@@ -236,5 +308,6 @@ def test_every_finding_has_a_valid_priority():
         assert finding.priority in {"high", "medium", "low"}
 
 
-def test_spec_declares_exactly_ten_categories():
-    assert len(ALL_CATEGORIES) == 10
+def test_every_declared_category_has_a_valid_evidence_class():
+    assert set(ALL_CATEGORIES.values()) <= {"records", "pixels", "both"}
+    assert len(ALL_CATEGORIES) == 12

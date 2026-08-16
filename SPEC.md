@@ -15,10 +15,17 @@ to "a shed exists in Manhattan". The permit join contributed no information.
 The product leads with a fact computable citywide, at zero inference cost, with
 no camera coverage and no API key: **how long each sidewalk shed has stood.**
 
-> **Headline, measured not estimated:** **9,581 currently-unexpired Sidewalk
-> Shed permits across 7,804 distinct buildings (BINs)** — `rbx6-tga4`, snapshot
-> 2026-08-16. Including Supported and Suspended Scaffold work types the figure
-> is 18,603 unexpired permits.
+> **Headline, regenerated from the committed snapshot:** **9,582 in-force
+> Sidewalk Shed permits across 7,805 distinct buildings (BINs)** — `rbx6-tga4`,
+> snapshot 2026-08-16. Across all three shed work types: **15,074 coverage
+> timelines across 9,789 buildings.**
+
+**Coverage convention, stated once and used everywhere.** A permit is in force
+on day D when `issued_date <= D <= expired_date` — **both bounds inclusive**.
+The distinction is not cosmetic: on this snapshot the strict reading gives 9,516
+Sidewalk Shed permits and the inclusive one 9,582. Every figure in SPEC, in
+`run_meta.json`, and in the report uses the inclusive definition, and each is
+reproducible from the cached pull.
 
 Duration is the story. Illegality is a rare, heavily caveated secondary flag.
 
@@ -96,6 +103,24 @@ and §7. `Signed-off` is additionally surfaced as its own signal rather than
 folded into either bucket: a shed observed standing under a signed-off permit —
 work reported complete — is among the most interesting observations available,
 and it belongs in the dossier as a question for a reviewer, not as a finding.
+
+**This assumption is conservative in one direction and anti-conservative in the
+other, and both belong here.** It suppresses gaps, which makes us accuse less —
+but it also inflates the present-tense inventory, which makes our headline
+larger:
+
+| | Buildings with coverage in force, 2026-08-16 |
+|---|---|
+| Counting signed-off permits as coverage (**the figure we publish**) | **9,789** |
+| Excluding sites whose latest permit is signed off and unexpired | **8,819** |
+| Difference | −970, **−9.9%** |
+
+1,576 coverage timelines rest on a permit that DOB records report as signed off.
+So roughly **one in ten buildings in "sheds standing right now" are buildings
+whose own records say the work is finished.** This is the single largest
+interpretive assumption in the pipeline, and it is therefore repeated in
+`run_meta.json["limitations"]` and in the README rather than living only here —
+a reader of run output should not have to find SPEC to encounter it.
 
 FISP (`xubg-57si`) joins on BIN: `current_status` (SAFE / SWARMP / UNSAFE / no
 report on file), `cycle`, last `filing_date`.
