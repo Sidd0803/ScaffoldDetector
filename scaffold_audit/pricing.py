@@ -8,13 +8,11 @@ If a rate here is stale the ledger under-counts, so ``RATES_AS_OF`` is written
 into every ledger and surfaced in the review UI: an operator can see how old the
 pricing assumption behind a spend figure is.
 
-**One entry's error runs the other way.** Where a model is under time-boxed
-promotional pricing we pin the standard rate, not the promotional one — the
-pinned number becomes correct when the promotion lapses, and until then the
-ledger *over*-estimates, which aborts early rather than overspending. Every such
-entry is flagged inline with the promotional rate and its expiry, so the
-under-count warning above can be read as true of every entry that carries no
-flag.
+There is deliberately **no date-conditional pricing branch**. Sonnet 5's
+$2/$10 was announced as introductory through 2026-08-31 and has since been made
+permanent — the scheduled increase will not occur. A branch written against that
+date would have started over-estimating Sonnet by 50% on 1 September and
+aborting jobs early against the cap, with nothing to signal why.
 """
 
 from __future__ import annotations
@@ -22,7 +20,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Any, Iterable
 
-RATES_AS_OF = "2026-06-24"
+RATES_AS_OF = "2026-08-16"
 
 # The Message Batches API is billed at half the standard rate.
 BATCH_DISCOUNT = 0.5
@@ -37,27 +35,16 @@ class ModelRate:
 
 RATES: dict[str, ModelRate] = {
     "claude-haiku-4-5": ModelRate("claude-haiku-4-5", 1.00, 5.00),
-    # PROMOTIONAL: introductory pricing of $2.00 / $10.00 is in force through
-    # 2026-08-31. The standard rate is pinned instead, so this entry currently
-    # OVER-estimates by 50% and becomes exact on 2026-09-01. Over-estimating
-    # aborts a run early rather than overspending, so this is the safe
-    # direction; it is flagged because it is the one entry where the module
-    # docstring's under-count warning does not apply.
-    "claude-sonnet-5": ModelRate("claude-sonnet-5", 3.00, 15.00),
+    # $2/$10 is the standard price. It was announced as introductory through
+    # 2026-08-31, but the increase to $3/$15 was cancelled — do not reintroduce
+    # an expiry here.
+    "claude-sonnet-5": ModelRate("claude-sonnet-5", 2.00, 10.00),
     "claude-opus-5": ModelRate("claude-opus-5", 5.00, 25.00),
 }
 
-# Entries pinned to a standard rate while a promotion is running, with the date
-# the pinned figure becomes exact. Surfaced in the ledger so a spend report can
-# say which way its own error points.
-PROMOTIONAL_RATES: dict[str, dict[str, Any]] = {
-    "claude-sonnet-5": {
-        "promotional_input_per_mtok": 2.00,
-        "promotional_output_per_mtok": 10.00,
-        "promotion_ends": "2026-08-31",
-        "pinned_estimate_direction": "over",
-    },
-}
+# No rate here is time-boxed. Kept as an explicit empty mapping so a future
+# promotional rate has an obvious home and is not smuggled into RATES.
+PROMOTIONAL_RATES: dict[str, dict[str, Any]] = {}
 
 # Tier 1 screens every candidate frame cheaply; tier 2 re-reads only the frames
 # tier 1 called positive. Both run through the Batches API.
@@ -95,33 +82,102 @@ def cost_usd(
     return dollars * (BATCH_DISCOUNT if batch else 1.0)
 
 
-# Anthropic bills an image at roughly (width x height) / 750 tokens. A 352x240
-# DOT frame is 84,480 / 750 = 113 tokens.
-IMAGE_TOKEN_DIVISOR = 750
+# Images are tokenised in 28x28 patches: ceil(w/28) * ceil(h/28), capped by the
+# model's resolution tier. An earlier (w*h)/750 approximation was written from
+# memory and is wrong.
+IMAGE_PATCH_PX = 28
 
 
-def image_tokens(width: int, height: int) -> int:
-    return round((width * height) / IMAGE_TOKEN_DIVISOR)
+@dataclass(frozen=True)
+class ImageTier:
+    name: str
+    max_edge_px: int
+    max_tokens: int
+
+
+# Resolution tier is a MODEL property, not a global one. High-res arrived with
+# Claude 4.7, so Opus 5 and Sonnet 5 qualify and Haiku 4.5 does not.
+STANDARD_TIER = ImageTier("standard", max_edge_px=1568, max_tokens=1568)
+HIGH_RES_TIER = ImageTier("high_res", max_edge_px=2576, max_tokens=4784)
+
+MODEL_IMAGE_TIER: dict[str, ImageTier] = {
+    "claude-haiku-4-5": STANDARD_TIER,
+    "claude-sonnet-5": HIGH_RES_TIER,
+    "claude-opus-5": HIGH_RES_TIER,
+}
+
+
+def image_tier_for(model_id: str) -> ImageTier:
+    rate_for(model_id)  # unpriced models fail here rather than silently tiering
+    try:
+        return MODEL_IMAGE_TIER[model_id]
+    except KeyError as exc:
+        raise UnknownModelError(f"no image tier recorded for {model_id!r}") from exc
+
+
+def image_tokens(width: int, height: int, model_id: str) -> int:
+    """Estimated image tokens for one image **on one model**.
+
+    Token count is not a property of the image alone. The same frame costs
+    different token counts on different models because they downscale to
+    different maximum edges, so a single count fanned out across models is
+    wrong — and it is wrong in the ledger's preflight, not just in a report.
+    Compute per model; use ``count_tokens`` for the authoritative figure.
+    """
+    tier = image_tier_for(model_id)
+    longest = max(width, height)
+    if longest > tier.max_edge_px:
+        scale = tier.max_edge_px / longest
+        width = max(1, int(width * scale))
+        height = max(1, int(height * scale))
+    patches = -(-width // IMAGE_PATCH_PX) * -(-height // IMAGE_PATCH_PX)
+    return min(patches, tier.max_tokens)
+
+
+def estimate_frame_cost(
+    model_id: str,
+    width: int,
+    height: int,
+    prompt_tokens: int,
+    output_tokens: int,
+    requests: int = 1,
+    batch: bool = True,
+) -> dict[str, Any]:
+    """Offline estimate for one model, tokens computed at that model's tier.
+
+    One code path, taking the model as input — not one token count fanned out.
+    """
+    tokens = image_tokens(width, height, model_id) + prompt_tokens
+    return {
+        "model": model_id,
+        "image_tier": image_tier_for(model_id).name,
+        "input_tokens_per_request": tokens,
+        "output_tokens_per_request": output_tokens,
+        "requests": requests,
+        "batch": batch,
+        "usd": requests * cost_usd(model_id, tokens, output_tokens, batch=batch),
+    }
 
 
 def compare_models(
-    input_tokens: int,
+    width: int,
+    height: int,
+    prompt_tokens: int,
     output_tokens: int,
     requests: int = 1,
     batch: bool = True,
     model_ids: Iterable[str] | None = None,
-) -> dict[str, float]:
-    """Fan one token count out to every model's dollar figure.
+) -> dict[str, dict[str, Any]]:
+    """Per-model estimates from one shared code path.
 
-    Costing each model from its own separately-derived token estimate lets the
-    figures drift out of the ratio the rate card fixes — Haiku 4.5 and Opus 5 are
-    exactly 5x on both input and output, so any correct pair must sit at 5:1.
-    A mismatch means the two came from different token assumptions, and since
-    this is the same arithmetic the ledger's preflight uses, that inconsistency
-    would propagate into the spend guardrail. One count in, every model out.
+    Figures across models do **not** sit at the rate-card ratio, because the
+    token counts differ by resolution tier as well. Anything asserting a fixed
+    Haiku:Opus ratio is enforcing a bug.
     """
     models = list(model_ids) if model_ids is not None else sorted(RATES)
     return {
-        model: requests * cost_usd(model, input_tokens, output_tokens, batch=batch)
+        model: estimate_frame_cost(
+            model, width, height, prompt_tokens, output_tokens, requests, batch
+        )
         for model in models
     }

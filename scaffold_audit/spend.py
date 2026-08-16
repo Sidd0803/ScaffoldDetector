@@ -59,6 +59,68 @@ class Entry:
 
 
 @dataclass
+class Commitment:
+    """Money the provider may charge us, from submit until every result settles.
+
+    The Batches API commits money at ``batches.create`` and settles it up to 24
+    hours later, possibly never. Modelling spend as settled-on-response produced
+    two failures the cap could not survive:
+
+    * one settled response retired the whole tier's estimate, so response 1 of
+      948 released the other 947 and a following tier was admitted against
+      budget that was already spent;
+    * a submitted batch that never settled left no trace at all, so a crash
+      between submit and results — the ordinary failure mode for an async job —
+      made the next run believe nothing had been spent.
+
+    A commitment carries its own outstanding value and retires it in proportion
+    to results settled, so committed spend never drops below what has actually
+    been promised.
+    """
+
+    commitment_id: str
+    tier: str
+    model: str
+    requests_total: int
+    estimate_per_request_usd: float
+    batch: bool
+    created_at: str
+    provider_ref: str = ""
+    requests_settled: int = 0
+    settled_usd: float = 0.0
+    closed_at: str | None = None
+    requests_unsettled_at_close: int = 0
+
+    @property
+    def outstanding_requests(self) -> int:
+        if self.closed_at is not None:
+            return 0
+        return max(0, self.requests_total - self.requests_settled)
+
+    @property
+    def outstanding_usd(self) -> float:
+        """Estimated cost of results not yet in. Zero once closed."""
+        return self.outstanding_requests * self.estimate_per_request_usd
+
+    @property
+    def committed_usd(self) -> float:
+        """Settled spend plus what is still outstanding on this commitment."""
+        return self.settled_usd + self.outstanding_usd
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["outstanding_requests"] = self.outstanding_requests
+        payload["outstanding_usd"] = round(self.outstanding_usd, 6)
+        payload["committed_usd"] = round(self.committed_usd, 6)
+        return payload
+
+    @classmethod
+    def from_dict(cls, payload: dict[str, Any]) -> "Commitment":
+        fields = {f for f in cls.__dataclass_fields__}
+        return cls(**{k: v for k, v in payload.items() if k in fields})
+
+
+@dataclass
 class SpendLedger:
     run_id: str
     run_ledger_path: Path
@@ -66,7 +128,13 @@ class SpendLedger:
     max_run_usd: float = DEFAULT_MAX_SPEND_PER_RUN_USD
     max_lifetime_usd: float = DEFAULT_MAX_SPEND_LIFETIME_USD
     entries: list[Entry] = field(default_factory=list)
+    commitments: list[Commitment] = field(default_factory=list)
     lifetime_before_run_usd: float = 0.0
+    # Unique per ledger instance, not per run_id: re-running the same --run-id
+    # previously overwrote the earlier run's lifetime entry, so two $1.00 runs
+    # left $1.00 on disk. In-run enforcement was safe because it over-counted,
+    # but the persisted total is what the NEXT run reads, so it compounded.
+    ledger_instance_id: str = ""
 
     # --- construction ---
 
@@ -91,6 +159,7 @@ class SpendLedger:
                 "MAX_LIFETIME_SPEND_USD", max_lifetime_usd, DEFAULT_MAX_SPEND_LIFETIME_USD
             ),
         )
+        ledger.ledger_instance_id = f"{run_id}::{_now()}"
         ledger.lifetime_before_run_usd = _read_lifetime_total(lifetime_path)
         ledger.flush()
         return ledger
@@ -99,23 +168,23 @@ class SpendLedger:
 
     @property
     def run_actual_usd(self) -> float:
-        return sum(e.usd for e in self.entries if e.kind == "actual")
+        """Settled spend only — what results have actually reported."""
+        return sum(c.settled_usd for c in self.commitments)
 
     @property
     def run_estimated_usd(self) -> float:
-        """Estimates for work not yet settled.
+        """Outstanding estimate across all open commitments.
 
-        An estimate is superseded once actuals for that tier land, so the
-        committed figure counts each tier's estimate only while it is still
-        outstanding. This keeps a tier from being charged twice against the cap.
+        Retires in proportion to results settled. Previously a tier's whole
+        estimate was dropped as soon as any one of its results landed, which let
+        one settled response of 948 release the other 947.
         """
-        settled = {e.tier for e in self.entries if e.kind == "actual"}
-        return sum(e.usd for e in self.entries if e.kind == "estimate" and e.tier not in settled)
+        return sum(c.outstanding_usd for c in self.commitments)
 
     @property
     def run_committed_usd(self) -> float:
         """What this run has spent or promised to spend."""
-        return self.run_actual_usd + self.run_estimated_usd
+        return sum(c.committed_usd for c in self.commitments)
 
     @property
     def lifetime_committed_usd(self) -> float:
@@ -139,15 +208,21 @@ class SpendLedger:
         max_output_tokens: int,
         requests: int,
         batch: bool = True,
-    ) -> float:
-        """Estimate a tier's cost and abort if it would breach either cap.
+    ) -> "Commitment":
+        """Check a tier against both caps and **reserve** the budget for it.
 
         ``input_tokens`` is the per-request count from ``count_tokens``;
         ``max_output_tokens`` is the ceiling we will pass as ``max_tokens``, so
         the estimate is an upper bound rather than a guess.
 
-        Returns the estimate. Raises :class:`SpendLimitExceeded` if it does not
-        fit — the caller is expected not to catch it.
+        Checking without reserving would let two tiers each pass against the
+        same unspent budget, so an accepted preflight returns an open
+        :class:`Commitment`. If the work is then never submitted, the caller
+        must :meth:`cancel_commitment` — otherwise the reservation counts
+        against the lifetime cap forever.
+
+        Raises :class:`SpendLimitExceeded` if it does not fit; the caller is
+        expected not to catch it.
         """
         if requests < 0:
             raise ValueError(f"requests must be non-negative, got {requests}")
@@ -169,7 +244,7 @@ class SpendLedger:
                 f"(already committed ${self.lifetime_committed_usd:.4f}). No request was sent."
             )
 
-        self._append(
+        self.entries.append(
             Entry(
                 kind="estimate",
                 tier=tier,
@@ -182,7 +257,108 @@ class SpendLedger:
                 at=_now(),
             )
         )
-        return estimate
+        return self.open_commitment(
+            tier, model, input_tokens, max_output_tokens, requests, batch=batch
+        )
+
+    def cancel_commitment(self, commitment: Commitment) -> None:
+        """Release a reservation whose work was never submitted.
+
+        Distinct from :meth:`close_commitment`, which retires a commitment that
+        *did* run. Cancelling something already settled would erase real spend,
+        so that is refused.
+        """
+        if commitment.settled_usd:
+            raise ValueError(
+                f"commitment {commitment.commitment_id} has settled spend; "
+                f"close it instead of cancelling."
+            )
+        if commitment in self.commitments:
+            self.commitments.remove(commitment)
+        self.flush()
+
+    def open_commitment(
+        self,
+        tier: str,
+        model: str,
+        input_tokens: int,
+        max_output_tokens: int,
+        requests: int,
+        batch: bool = True,
+        commitment_id: str | None = None,
+    ) -> Commitment:
+        """Record money as committed. Call **before** submitting the work.
+
+        Persisted immediately, because the window between this call and the
+        provider accepting the request is exactly where an unrecorded charge
+        would otherwise be created. Attach the provider's id afterwards with
+        :meth:`attach_provider_ref`.
+        """
+        per_request = cost_usd(model, input_tokens, max_output_tokens, batch=batch)
+        commitment = Commitment(
+            commitment_id=commitment_id or f"{tier}-{len(self.commitments) + 1}-{_now()}",
+            tier=tier,
+            model=model,
+            requests_total=requests,
+            estimate_per_request_usd=per_request,
+            batch=batch,
+            created_at=_now(),
+        )
+        self.commitments.append(commitment)
+        self.flush()
+        return commitment
+
+    def attach_provider_ref(self, commitment: Commitment, provider_ref: str) -> None:
+        commitment.provider_ref = provider_ref
+        self.flush()
+
+    def settle(
+        self,
+        commitment: Commitment,
+        input_tokens: int,
+        output_tokens: int,
+        requests: int = 1,
+    ) -> float:
+        """Record one settled result. Never raises on overrun.
+
+        The money is already spent by the time a response exists; refusing to
+        record it would only make the ledger wrong. Retires exactly ``requests``
+        worth of the commitment's outstanding estimate, no more.
+        """
+        actual = cost_usd(
+            commitment.model, input_tokens, output_tokens, batch=commitment.batch
+        )
+        commitment.requests_settled = min(
+            commitment.requests_total, commitment.requests_settled + requests
+        )
+        commitment.settled_usd += actual
+        self.entries.append(
+            Entry(
+                kind="actual",
+                tier=commitment.tier,
+                model=commitment.model,
+                requests=requests,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                usd=actual,
+                batch=commitment.batch,
+                at=_now(),
+            )
+        )
+        self.flush()
+        return actual
+
+    def close_commitment(self, commitment: Commitment) -> None:
+        """Mark a commitment finished: every result has been read.
+
+        Any requests still unsettled at this point produced no usage — they
+        errored — so their outstanding estimate is released. The count is kept
+        so a batch that silently lost results is visible rather than just
+        cheaper than expected.
+        """
+        commitment.requests_unsettled_at_close = commitment.outstanding_requests
+        commitment.closed_at = _now()
+        self.flush()
 
     def record_actual(
         self,
@@ -193,25 +369,12 @@ class SpendLedger:
         requests: int = 1,
         batch: bool = True,
     ) -> float:
-        """Record settled usage read off a response. Never raises on overrun.
-
-        The money is already spent by the time a response exists; refusing to
-        record it would only make the ledger wrong.
-        """
-        actual = cost_usd(model, input_tokens, output_tokens, batch=batch)
-        self._append(
-            Entry(
-                kind="actual",
-                tier=tier,
-                model=model,
-                requests=requests,
-                input_tokens=input_tokens,
-                output_tokens=output_tokens,
-                usd=actual,
-                batch=batch,
-                at=_now(),
-            )
+        """Settle against an ad-hoc commitment, for non-batch single calls."""
+        commitment = self.open_commitment(
+            tier, model, input_tokens, output_tokens, requests, batch=batch
         )
+        actual = self.settle(commitment, input_tokens, output_tokens, requests=requests)
+        self.close_commitment(commitment)
         return actual
 
     def check_still_within_caps(self, tier: str) -> None:
@@ -247,13 +410,10 @@ class SpendLedger:
 
     # --- persistence ---
 
-    def _append(self, entry: Entry) -> None:
-        self.entries.append(entry)
-        self.flush()
-
     def to_dict(self) -> dict[str, Any]:
         return {
             "run_id": self.run_id,
+            "ledger_instance_id": self.ledger_instance_id,
             "rates_as_of": RATES_AS_OF,
             "batch_discount": BATCH_DISCOUNT,
             "caps_usd": {"per_run": self.max_run_usd, "lifetime": self.max_lifetime_usd},
@@ -264,13 +424,26 @@ class SpendLedger:
             "lifetime_before_run_usd": round(self.lifetime_before_run_usd, 6),
             "lifetime_committed_usd": round(self.lifetime_committed_usd, 6),
             "lifetime_remaining_usd": round(self.lifetime_remaining_usd, 6),
+            "unsettled_commitments": [
+                c.to_dict() for c in self.commitments if c.closed_at is None
+            ],
+            "commitments": [c.to_dict() for c in self.commitments],
             "entries": [entry.to_dict() for entry in self.entries],
         }
 
     def flush(self) -> None:
         self.run_ledger_path.parent.mkdir(parents=True, exist_ok=True)
-        self.run_ledger_path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
-        _write_lifetime(self.lifetime_ledger_path, self.run_id, self.run_actual_usd)
+        _atomic_write(self.run_ledger_path, json.dumps(self.to_dict(), indent=2))
+        # Committed, not settled: an unsettled batch must survive a crash, or
+        # the next run reads a lifetime total that omits real charges.
+        _write_lifetime(
+            self.lifetime_ledger_path,
+            self.ledger_instance_id or self.run_id,
+            self.run_id,
+            self.run_committed_usd,
+            self.run_actual_usd,
+            [c.to_dict() for c in self.commitments if c.closed_at is None],
+        )
 
 
 def _now() -> str:
@@ -306,16 +479,57 @@ def _read_lifetime(path: Path) -> dict[str, Any]:
 
 
 def _read_lifetime_total(path: Path) -> float:
-    return sum(float(v) for v in _read_lifetime(path)["runs"].values())
+    """Lifetime spend counting COMMITTED, not merely settled.
+
+    A batch submitted by a process that then died is a real charge with no
+    result yet. Counting only settled spend let it vanish, so the next run
+    believed the budget was untouched.
+    """
+    return sum(
+        float(entry.get("committed_usd", entry.get("actual_usd", 0.0)))
+        for entry in _read_lifetime(path)["runs"].values()
+    )
 
 
-def _write_lifetime(path: Path, run_id: str, run_actual_usd: float) -> None:
-    data = _read_lifetime(path)
-    data["runs"][run_id] = round(run_actual_usd, 6)
-    data["total_usd"] = round(sum(float(v) for v in data["runs"].values()), 6)
-    data["updated_at"] = _now()
+def _atomic_write(path: Path, text: str) -> None:
+    """Write via temp file and rename.
+
+    A crash partway through a direct write leaves invalid JSON, and the ledger
+    fails closed on unreadable input — so a torn write would brick every future
+    run until someone hand-deleted the file.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(data, indent=2), encoding="utf-8")
+    temp = path.with_suffix(path.suffix + f".tmp{os.getpid()}")
+    temp.write_text(text, encoding="utf-8")
+    temp.replace(path)
+
+
+def _write_lifetime(
+    path: Path,
+    ledger_instance_id: str,
+    run_id: str,
+    committed_usd: float,
+    actual_usd: float,
+    unsettled: list[dict[str, Any]],
+) -> None:
+    data = _read_lifetime(path)
+    # Keyed by ledger instance, not run_id: re-running the same --run-id used to
+    # overwrite the earlier entry, so two $1.00 runs left $1.00 on disk.
+    data["runs"][ledger_instance_id] = {
+        "run_id": run_id,
+        "committed_usd": round(committed_usd, 6),
+        "actual_usd": round(actual_usd, 6),
+        "unsettled_commitments": unsettled,
+        "updated_at": _now(),
+    }
+    data["total_committed_usd"] = round(
+        sum(float(e.get("committed_usd", 0.0)) for e in data["runs"].values()), 6
+    )
+    data["total_settled_usd"] = round(
+        sum(float(e.get("actual_usd", 0.0)) for e in data["runs"].values()), 6
+    )
+    data["updated_at"] = _now()
+    _atomic_write(path, json.dumps(data, indent=2))
 
 
 def summarise_entries(entries: Iterable[Entry]) -> dict[str, dict[str, float]]:

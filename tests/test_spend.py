@@ -92,31 +92,54 @@ def test_lifetime_cap_counts_spend_from_previous_runs(tmp_path):
     assert "lifetime cap" in str(exc.value)
 
 
-def test_preflight_within_cap_records_the_estimate(tmp_path):
+def test_preflight_within_cap_reserves_the_budget(tmp_path):
     led = ledger(tmp_path, run_usd=2.00)
-    estimate = led.preflight("tier1", TIER_1_MODEL, 2_000, 500, requests=100)
-    assert estimate > 0
-    assert led.run_committed_usd == pytest.approx(estimate)
+    commitment = led.preflight("tier1", TIER_1_MODEL, 2_000, 500, requests=100)
+    assert commitment.outstanding_usd > 0
+    assert led.run_committed_usd == pytest.approx(commitment.outstanding_usd)
     assert [e.kind for e in led.entries] == ["estimate"]
 
 
-def test_estimate_stops_counting_once_actuals_land(tmp_path):
+def test_estimate_retires_in_proportion_to_results_settled(tmp_path):
+    """G1 regression. One settled response used to retire the whole tier's
+    estimate, so response 1 of 948 released the other 947 and a following tier
+    was admitted against budget that was already promised."""
     led = ledger(tmp_path)
-    led.preflight("tier1", TIER_1_MODEL, 2_000, 500, requests=100)
-    committed_on_estimate = led.run_committed_usd
-    led.record_actual("tier1", TIER_1_MODEL, 200_000, 5_000, requests=100)
-    # The tier is settled, so it is charged once — at actuals, not estimate+actual.
+    commitment = led.preflight("tier1", TIER_1_MODEL, 2_000, 500, requests=100)
+    reserved = led.run_committed_usd
+    per_request = commitment.estimate_per_request_usd
+
+    led.settle(commitment, input_tokens=2_000, output_tokens=50, requests=1)
+    # Exactly one request's worth of the reservation is released, not all of it.
+    assert commitment.outstanding_requests == 99
+    assert led.run_committed_usd == pytest.approx(
+        reserved - per_request + commitment.settled_usd
+    )
+    assert led.run_committed_usd > reserved * 0.9
+
+    for _ in range(99):
+        led.settle(commitment, input_tokens=2_000, output_tokens=50, requests=1)
+    assert commitment.outstanding_requests == 0
     assert led.run_committed_usd == pytest.approx(led.run_actual_usd)
-    assert led.run_committed_usd < committed_on_estimate
 
 
-def test_outstanding_estimate_from_another_tier_still_counts(tmp_path):
+def test_one_settled_response_does_not_admit_an_oversized_next_tier(tmp_path):
+    """The measured consequence of G1: a $2.00 cap admitting $2.71 of work."""
+    led = ledger(tmp_path, run_usd=2.00)
+    commitment = led.preflight("tier1", TIER_1_MODEL, 2_000, 300, requests=948)
+    led.settle(commitment, input_tokens=2_000, output_tokens=60, requests=1)
+    with pytest.raises(SpendLimitExceeded):
+        led.preflight("tier2", TIER_1_MODEL, 2_000, 300, requests=1_900)
+
+
+def test_outstanding_reservation_from_another_tier_still_counts(tmp_path):
     led = ledger(tmp_path)
-    led.preflight("tier1", TIER_1_MODEL, 2_000, 500, requests=10)
-    led.preflight("tier2", TIER_2_MODEL, 2_000, 500, requests=10)
-    led.record_actual("tier1", TIER_1_MODEL, 20_000, 500, requests=10)
-    tier2_estimate = next(e for e in led.entries if e.tier == "tier2" and e.kind == "estimate")
-    assert led.run_estimated_usd == pytest.approx(tier2_estimate.usd)
+    first = led.preflight("tier1", TIER_1_MODEL, 2_000, 500, requests=10)
+    second = led.preflight("tier2", TIER_2_MODEL, 2_000, 500, requests=10)
+    for _ in range(10):
+        led.settle(first, input_tokens=2_000, output_tokens=50, requests=1)
+    led.close_commitment(first)
+    assert led.run_estimated_usd == pytest.approx(second.outstanding_usd)
 
 
 def test_second_tier_is_blocked_when_first_tier_actuals_overran(tmp_path):
@@ -140,6 +163,32 @@ def test_exactly_at_the_cap_is_allowed(tmp_path):
     # 1M input tokens on Haiku batched = $0.50 exactly.
     led.preflight("tier1", TIER_1_MODEL, 1_000_000, 0, requests=1)
     assert led.run_committed_usd == pytest.approx(0.50)
+
+
+def test_cancelling_a_reservation_releases_it(tmp_path):
+    led = ledger(tmp_path)
+    commitment = led.preflight("tier1", TIER_1_MODEL, 2_000, 300, requests=100)
+    assert led.run_committed_usd > 0
+    led.cancel_commitment(commitment)
+    assert led.run_committed_usd == 0.0
+
+
+def test_a_settled_commitment_cannot_be_cancelled(tmp_path):
+    led = ledger(tmp_path)
+    commitment = led.preflight("tier1", TIER_1_MODEL, 2_000, 300, requests=10)
+    led.settle(commitment, input_tokens=2_000, output_tokens=50, requests=1)
+    with pytest.raises(ValueError, match="settled spend"):
+        led.cancel_commitment(commitment)
+
+
+def test_closing_releases_only_the_unsettled_remainder(tmp_path):
+    led = ledger(tmp_path)
+    commitment = led.preflight("tier1", TIER_1_MODEL, 2_000, 300, requests=10)
+    for _ in range(4):
+        led.settle(commitment, input_tokens=2_000, output_tokens=50, requests=1)
+    led.close_commitment(commitment)
+    assert commitment.requests_unsettled_at_close == 6
+    assert led.run_committed_usd == pytest.approx(led.run_actual_usd)
 
 
 def test_one_cent_over_the_cap_aborts(tmp_path):
@@ -202,27 +251,102 @@ def test_env_vars_configure_the_caps(tmp_path, monkeypatch):
 # --- one estimator, not two ---
 
 
-def test_model_costs_derive_from_one_token_count_in_fixed_ratio():
-    """Haiku 4.5 and Opus 5 are exactly 5x on both input and output, so any
-    correctly-computed pair must sit at 5:1. A mismatch means the two figures
-    came from different token assumptions — the same arithmetic the ledger's
-    preflight uses, so the inconsistency would reach the spend guardrail."""
-    from scaffold_audit.pricing import compare_models
+def test_token_count_is_per_model_tier_not_shared():
+    """Replaces an earlier test that asserted a fixed 5:1 Haiku:Opus ratio.
+    That invariant was invalid and enforced a bug: models differ by image
+    resolution TIER as well as rate, so two correctly-computed figures should
+    NOT sit at the rate-card ratio."""
+    from scaffold_audit.pricing import image_tier_for, image_tokens
 
-    costs = compare_models(413, 300, requests=948, batch=True)
-    assert costs[TIER_2_MODEL] / costs[TIER_1_MODEL] == pytest.approx(5.0)
+    assert image_tier_for(TIER_1_MODEL).name == "standard"
+    assert image_tier_for(TIER_2_MODEL).name == "high_res"
+    # A frame above the standard tier's max edge tokenises differently.
+    assert image_tokens(1920, 1080, TIER_1_MODEL) != image_tokens(1920, 1080, TIER_2_MODEL)
+    # Below both tiers' max edge, the count is identical — which is why 97.5%
+    # of this corpus is unaffected by the distinction.
+    assert image_tokens(352, 240, TIER_1_MODEL) == image_tokens(352, 240, TIER_2_MODEL)
+
+
+def test_patch_formula_matches_documented_maximum():
+    from scaffold_audit.pricing import image_tokens
+
+    # 28x28 patches: ceil(352/28) * ceil(240/28) = 13 * 9 = 117.
+    assert image_tokens(352, 240, TIER_1_MODEL) == 117
+    # A 4K frame lands exactly on the documented high-res per-image maximum.
+    assert image_tokens(3840, 2160, TIER_2_MODEL) == 4784
 
 
 def test_batch_discount_preserves_the_ratio():
+    """Still valid after the tier correction: the batch discount is a flat 0.5
+    on both input and output for every model, regardless of image tier."""
     from scaffold_audit.pricing import compare_models
 
-    batched = compare_models(413, 300, batch=True)
-    full = compare_models(413, 300, batch=False)
+    batched = compare_models(352, 240, 150, 150, batch=True)
+    full = compare_models(352, 240, 150, 150, batch=False)
     for model in batched:
-        assert batched[model] == pytest.approx(full[model] * 0.5)
+        assert batched[model]["usd"] == pytest.approx(full[model]["usd"] * 0.5)
 
 
-def test_image_token_estimate_matches_the_published_divisor():
-    from scaffold_audit.pricing import image_tokens
+def test_sonnet_is_pinned_at_the_permanent_rate_with_no_expiry():
+    from scaffold_audit.pricing import PROMOTIONAL_RATES, rate_for
 
-    assert image_tokens(352, 240) == 113  # 84,480 / 750
+    rate = rate_for("claude-sonnet-5")
+    assert (rate.input_per_mtok, rate.output_per_mtok) == (2.00, 10.00)
+    # A date-conditional branch would have started over-estimating by 50% on
+    # 2026-09-01 and aborting jobs early against the cap.
+    assert PROMOTIONAL_RATES == {}
+
+
+# --- G2: a submitted batch that never settles must survive the process ---
+
+
+def test_unsettled_commitment_persists_to_the_lifetime_ledger(tmp_path):
+    """G2 regression. The Batches API commits money at create and settles up to
+    24h later. Writing only settled spend meant a crash between submit and
+    results left a real charge with no trace, and the next run believed the
+    budget was untouched — the ordinary failure mode for an async batch job."""
+    first = ledger(tmp_path, run_usd=2.00, lifetime_usd=20.00, run_id="run-1")
+    commitment = first.preflight("tier1", TIER_1_MODEL, 2_000, 300, requests=948)
+    assert commitment.outstanding_usd > 0
+    # Process dies here: batch submitted, no results read, no settle() called.
+
+    payload = json.loads(first.lifetime_ledger_path.read_text())
+    assert payload["total_committed_usd"] == pytest.approx(first.run_committed_usd)
+    assert payload["total_committed_usd"] > 0
+
+    # A fresh ledger must see the unsettled commitment as spent budget.
+    second = ledger(tmp_path, run_usd=2.00, lifetime_usd=20.00, run_id="run-2")
+    assert second.lifetime_before_run_usd == pytest.approx(first.run_committed_usd)
+
+
+def test_unsettled_commitment_detail_is_recoverable_after_a_crash(tmp_path):
+    led = ledger(tmp_path)
+    commitment = led.preflight("tier1", TIER_1_MODEL, 2_000, 300, requests=100)
+    led.attach_provider_ref(commitment, "msgbatch_abc123")
+    entry = json.loads(led.lifetime_ledger_path.read_text())["runs"]
+    unsettled = next(iter(entry.values()))["unsettled_commitments"]
+    assert len(unsettled) == 1
+    assert unsettled[0]["provider_ref"] == "msgbatch_abc123"
+    assert unsettled[0]["outstanding_requests"] == 100
+
+
+def test_rerunning_the_same_run_id_does_not_overwrite_lifetime_spend(tmp_path):
+    """G3 regression. Keyed by run_id, two $1.00 runs left $1.00 on disk. In-run
+    enforcement was safe because it over-counted, but the persisted total is
+    what the NEXT run reads, so the error compounded across runs."""
+    first = ledger(tmp_path, run_usd=10.0, lifetime_usd=20.0, run_id="same-id")
+    first.record_actual("tier1", TIER_1_MODEL, 1_000_000, 0, requests=1)
+    second = ledger(tmp_path, run_usd=10.0, lifetime_usd=20.0, run_id="same-id")
+    second.record_actual("tier1", TIER_1_MODEL, 1_000_000, 0, requests=1)
+    third = ledger(tmp_path, run_usd=10.0, lifetime_usd=20.0, run_id="same-id")
+    assert third.lifetime_before_run_usd == pytest.approx(1.00)
+
+
+def test_lifetime_ledger_is_written_atomically(tmp_path):
+    """G4. A torn write leaves invalid JSON, and the ledger fails closed on
+    unreadable input — so it would brick every future run."""
+    led = ledger(tmp_path)
+    led.preflight("tier1", TIER_1_MODEL, 1_000, 100, requests=5)
+    leftovers = list(led.lifetime_ledger_path.parent.glob("*.tmp*"))
+    assert leftovers == []
+    json.loads(led.lifetime_ledger_path.read_text())  # parses

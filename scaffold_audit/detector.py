@@ -234,17 +234,20 @@ class ClaudeDetector(Detector):
             return list(requests), 0
         return list(requests[:affordable]), len(requests) - affordable
 
-    def preflight(self, requests: Sequence[DetectionRequest]) -> float | None:
-        """Count tokens on a representative frame, then ask the ledger.
+    def preflight(self, requests: Sequence[DetectionRequest]):
+        """Count tokens on a representative frame, then reserve budget.
+
+        count_tokens is the authoritative figure — it accounts for the model's
+        image resolution tier without us reimplementing the patch arithmetic,
+        which is where the offline estimate went wrong twice.
 
         Raises ``SpendLimitExceeded`` from the ledger if this tier does not fit.
         """
         if self.ledger is None or not requests:
             return None
         self.ledger.check_still_within_caps(self.tier)
-        sample = self._params(requests[0])
         counted = self.client.messages.count_tokens(
-            model=self.model_id, messages=sample["messages"]
+            model=self.model_id, messages=self._params(requests[0])["messages"]
         )
         return self.ledger.preflight(
             tier=self.tier,
@@ -260,44 +263,69 @@ class ClaudeDetector(Detector):
     def detect_batch(self, requests: Sequence[DetectionRequest]) -> dict[str, DetectionResult]:
         if not requests:
             return {}
-        self.preflight(requests)
+        # preflight reserves the budget before anything is submitted. The
+        # Batches API commits money at create and settles it up to 24 hours
+        # later, so the reservation must already be on disk by then.
+        commitment = self.preflight(requests)
 
-        batch = self.client.messages.batches.create(
-            requests=[
-                {"custom_id": request.frame_id, "params": self._params(request)}
-                for request in requests
-            ]
-        )
-        batch = self._await_batch(batch.id)
+        try:
+            batch = self.client.messages.batches.create(
+                requests=[
+                    {"custom_id": request.frame_id, "params": self._params(request)}
+                    for request in requests
+                ]
+            )
+        except Exception:
+            # Nothing was submitted, so nothing will be charged. Release the
+            # reservation rather than leaving it counting against the cap.
+            if commitment is not None and self.ledger is not None:
+                self.ledger.cancel_commitment(commitment)
+            raise
+        if commitment is not None and self.ledger is not None:
+            self.ledger.attach_provider_ref(commitment, batch.id)
 
-        results = {request.frame_id: DetectionResult(request.frame_id) for request in requests}
-        for entry in self.client.messages.batches.results(batch.id):
-            frame_id = entry.custom_id
-            outcome = entry.result
-            if outcome.type != "succeeded":
-                results[frame_id] = DetectionResult(
-                    frame_id, error=f"batch_result_{outcome.type}"
-                )
-                continue
-            message = outcome.message
-            if self.ledger is not None:
+        try:
+            batch = self._await_batch(batch.id)
+
+            results = {r.frame_id: DetectionResult(r.frame_id) for r in requests}
+            for entry in self.client.messages.batches.results(batch.id):
+                frame_id = entry.custom_id
+                outcome = entry.result
+                if outcome.type != "succeeded":
+                    results[frame_id] = DetectionResult(
+                        frame_id, error=f"batch_result_{outcome.type}"
+                    )
+                    continue
+                message = outcome.message
                 usage = getattr(message, "usage", None)
-                if usage is not None:
-                    self.ledger.record_actual(
-                        tier=self.tier,
-                        model=self.model_id,
+                if commitment is not None and self.ledger is not None and usage is not None:
+                    # Settles exactly one request's worth of the commitment, so
+                    # the remaining outstanding estimate stays committed.
+                    self.ledger.settle(
+                        commitment,
                         input_tokens=getattr(usage, "input_tokens", 0) or 0,
                         output_tokens=getattr(usage, "output_tokens", 0) or 0,
                         requests=1,
-                        batch=True,
                     )
-            text = "".join(
-                block.text for block in message.content if getattr(block, "type", "") == "text"
-            )
-            try:
-                results[frame_id] = DetectionResult(frame_id, detections=parse_detections(text))
-            except (json.JSONDecodeError, ValueError, TypeError) as exc:
-                results[frame_id] = DetectionResult(frame_id, error=f"unparseable_response: {exc}")
+                text = "".join(
+                    block.text
+                    for block in message.content
+                    if getattr(block, "type", "") == "text"
+                )
+                try:
+                    results[frame_id] = DetectionResult(
+                        frame_id, detections=parse_detections(text)
+                    )
+                except (json.JSONDecodeError, ValueError, TypeError) as exc:
+                    results[frame_id] = DetectionResult(
+                        frame_id, error=f"unparseable_response: {exc}"
+                    )
+        finally:
+            # Only closed once every result has been read. If this raises or the
+            # process dies first, the commitment stays open and its outstanding
+            # estimate keeps counting against the lifetime cap.
+            if commitment is not None and self.ledger is not None:
+                self.ledger.close_commitment(commitment)
         return results
 
     def _await_batch(self, batch_id: str) -> Any:

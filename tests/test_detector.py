@@ -253,16 +253,43 @@ def make_ledger(tmp_path, run_usd=2.00) -> SpendLedger:
     )
 
 
-def test_preflight_uses_count_tokens_and_records_an_estimate(tmp_path):
+def test_preflight_uses_count_tokens_and_reserves_the_budget(tmp_path):
     ledger = make_ledger(tmp_path)
     client = FakeAnthropic(counted_input_tokens=2_000)
     detector = ClaudeDetector(ledger=ledger, client=client)
-    estimate = detector.preflight(requests_for(tmp_path))
+    commitment = detector.preflight(requests_for(tmp_path))
     assert client.count_tokens_calls == 1
-    # 3 requests x (2000 in @ $1/Mtok + 700 out @ $5/Mtok) x 0.5 batch discount
+    # 3 requests x (2000 in @ $1/Mtok + 300 out @ $5/Mtok) x 0.5 batch discount
     expected = 3 * ((2_000 * 1.00 + MAX_OUTPUT_TOKENS * 5.00) / 1_000_000) * 0.5
-    assert estimate == pytest.approx(expected)
+    assert commitment.outstanding_usd == pytest.approx(expected)
     assert ledger.run_committed_usd == pytest.approx(expected)
+
+
+def test_a_failed_submission_releases_the_reservation(tmp_path):
+    """Nothing was submitted, so nothing will be charged — the reservation must
+    not keep counting against the lifetime cap."""
+
+    class FailingCreate(FakeAnthropic):
+        def __init__(self):
+            super().__init__()
+            self.messages.batches.create = self._boom
+
+        def _boom(self, requests):
+            raise RuntimeError("network died")
+
+    ledger = make_ledger(tmp_path)
+    detector = ClaudeDetector(ledger=ledger, client=FailingCreate())
+    with pytest.raises(RuntimeError, match="network died"):
+        detector.detect_batch(requests_for(tmp_path, count=3))
+    assert ledger.run_committed_usd == 0.0
+
+
+def test_the_commitment_is_closed_after_all_results_are_read(tmp_path):
+    ledger = make_ledger(tmp_path)
+    detector = ClaudeDetector(ledger=ledger, client=FakeAnthropic())
+    detector.detect_batch(requests_for(tmp_path, count=3))
+    assert all(c.closed_at is not None for c in ledger.commitments)
+    assert ledger.run_committed_usd == pytest.approx(ledger.run_actual_usd)
 
 
 def test_detect_batch_aborts_before_creating_a_batch_when_over_cap(tmp_path):
