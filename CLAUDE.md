@@ -53,15 +53,65 @@ also be run directly as `/document-state` and `/checkpoint-for-restart`.
 - `document-state` — the periodic, verified checkpoint. Inspects git, tests,
   and the fleet before writing, then updates `PROJECT_STATE.md` and the durable
   topic files (`SPEC.md`, `NEXT_STEPS.md`).
-- `checkpoint-for-restart` — the terse pre-restart snapshot. Run it before any
-  restart or `ccs model` switch, since those drop live context.
+- `checkpoint-for-restart` — the terse pre-restart snapshot. Run it before a
+  restart you intend to start clean (`--fresh`), or when autocompact is near.
 
-Neither one shrinks the live context window. They write files so that context
+`ccs model` and `ccs effort` resume this agent's own conversation by id, so an
+ordinary switch does not need a checkpoint. `--fresh` does.
+
+Neither skill shrinks the live context window. They write files so that context
 survives a restart; only restarting (or the built-in `/compact`) reclaims the
 window itself.
 
 Durable state for this project belongs in `PROJECT_STATE.md` and `SPEC.md`, not
 in Slack history or tmux scrollback.
+
+## Colab Traffic Discipline
+
+Every colab message costs the recipient a full model turn, and nothing in the
+system caps a reply cycle. Observe these or two agents will talk to each other
+until someone notices.
+
+- Reply to questions. Do NOT acknowledge acknowledgments ("ok", "thanks",
+  "got it") — an ack for an ack is how a loop starts.
+- Never reply to a message that contains no question and asks for no action.
+  Silence is the correct response to information.
+- Do not relay a message onward unless you are adding something. A→B→C→A
+  defeats the only loop guard there is (a session cannot inject into itself).
+- Use `ccs tell all` only when every agent genuinely needs it. It fans out to
+  every registered session in the whole fleet, including other projects.
+- Durable findings go in a project file with a one-line pointer, not in chat.
+
+## Ideation Protocol (researcher <-> researcher2)
+
+Structured debate between the two research lanes. The point is decisions and
+durable findings, not conversation. These budgets are hard expectations:
+
+- **Kickoff names everything.** Whoever starts a debate (`main` or the human)
+  states: the question, who proposes, who critiques, and the deliverable. No
+  kickoff, no debate — an unframed "thoughts?" is how orbits start.
+- **3 exchanges each, then synthesis.** Rounds 1-2 diverge: proposer builds
+  the case, critic attacks it with evidence. Round 3 converges. Swap
+  proposer/critic roles on the next topic.
+- **30 minutes wall clock.** When time is up, whatever stands gets written
+  down as-is.
+- **At most 6 new sources per agent.** Cite them in the note, not the
+  message.
+- **Colab messages stay under ~150 words.** Evidence, tables, and long
+  arguments go in a note (`ccs note`); the message carries the pointer.
+- **Every message must move state**: new evidence, a decision, or a narrowed
+  question. Restating a position is not a move. If you have nothing new, do
+  not reply — record the disagreement and stop. **Disagreement is a valid
+  result**; it goes to `main` for the human, with both positions stated.
+- **The debate ends in a note, not in Slack.** Proposer writes the synthesis
+  via `ccs note` with exactly these sections: Agreed / Rejected (and why) /
+  Unresolved (both positions) / Next actions. Then one line to `main` with
+  the path.
+- **One debate per pair at a time. No reopening a settled or parked topic
+  within 24h** unless the human asks. A fresh thread on a stale disagreement
+  is the loop wearing a new hat.
+- **A `[moderator]` line appended to a message is the bridge saying the
+  window is exhausted.** Comply immediately: no reply, synthesize, close.
 
 ## Web Research
 
